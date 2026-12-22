@@ -341,10 +341,16 @@ class RealEstateWorkflowGraph:
                             drift_out = self.adaptive_controller.promote_or_rollback_on_drift(
                                 domain="data_cleaning",
                                 actor="workflow_drift_monitor",
+                                tenant_id=requested_by,
+                                approver_role="approver",
+                                actor_tenant_id=requested_by,
                             )
                         else:
                             drift_out = {
-                                "drift_report": self.adaptive_controller.monitor_policy_drift(domain="data_cleaning").model_dump(),
+                                "drift_report": self.adaptive_controller.monitor_policy_drift(
+                                    domain="data_cleaning",
+                                    tenant_id=requested_by,
+                                ).model_dump(),
                                 "rolled_back": False,
                             }
                         if state.policy_metadata is None:

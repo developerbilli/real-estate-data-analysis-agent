@@ -419,3 +419,29 @@ def test_shadow_recommendation_never_receives_baseline_outcome(tmp_path: Path):
     assert cov["agreement_rate"] == 0.0
     assert cov["unobserved_shadow_actions"] == ["impute_cohort"]
     assert any("ZERO executed outcome records" in w for w in cov["warnings"])
+
+
+def test_workflow_passes_tenant_id_to_drift_monitoring(tmp_path: Path):
+    csv_file = tmp_path / "units_td.csv"
+    csv_file.write_text(
+        "unit_id,project_id,availability_status,price,area_sqft,locality\n"
+        "U1,P1,Available,5000000,1000,Bopal\n"
+        "U2,P1,Sold,6500000,1200,Satellite\n",
+        encoding="utf-8",
+    )
+    svc, reg, ctrl = _setup_controller(tmp_path, mode="shadow")
+    graph = RealEstateWorkflowGraph(
+        checkpointer=DurableCheckpointer(tmp_path / "cp_td"),
+        approval_manager=ApprovalManager(storage_path=tmp_path / "app_td.db"),
+        feedback_service=svc,
+        adaptive_controller=ctrl,
+    )
+    state = graph.run(
+        AgentState(task_id="task_td", dataset_ids=["ds_td"], user_query="Analyze"),
+        dataset_path=csv_file,
+        requested_by="acme_realty",
+        business_objective="reduce_unsold",
+    )
+    dr = state.policy_metadata["drift_check"]["drift_report"]
+    assert dr["tenant_id"] == "acme_realty"
+    assert dr["policy_scope"] == "tenant"
