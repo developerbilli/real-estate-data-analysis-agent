@@ -1,11 +1,23 @@
 version: "3.9"
 services:
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
   real-estate-agent:
     build: .
     ports:
       - "5050:5050"
     environment:
       - OLLAMA_MODEL=qwen2.5:7b
+      - OLLAMA_URL=http://ollama:11434/api/generate
     volumes:
       - ./data:/app/data
+    depends_on:
+      - ollama
 
+volumes:
+  ollama_data:

@@ -2,10 +2,12 @@ FROM python:3.11-slim
 
 RUN useradd --create-home --shell /bin/bash appuser
 WORKDIR /app
-COPY . /app
 
-RUN pip install --no-cache-dir flask==3.1.3 pydantic==2.12.5 openpyxl==3.1.5 gunicorn==23.0.0 \
-    && chown -R appuser:appuser /app
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY . /app
+RUN chown -R appuser:appuser /app
 
 USER appuser
 EXPOSE 5050
