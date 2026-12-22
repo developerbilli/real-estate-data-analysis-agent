@@ -84,11 +84,12 @@ def _require_authenticated_user():
         raise PermissionError("Missing or invalid Authorization Bearer token.")
     token = auth_header[len("Bearer "):].strip()
     try:
-        user_id, token_role = verify_jwt_token(token)
+        user_id, _token_role = verify_jwt_token(token)
         with sqlite3.connect(DATASET_DB_PATH) as conn:
             row = conn.execute("SELECT role FROM users WHERE user_id = ?", (user_id,)).fetchone()
-        current_role = row[0] if row else token_role
-        return user_id, current_role
+        if not row:
+            raise PermissionError("User account does not exist.")
+        return user_id, row[0]
     except ValueError as exc:
         raise PermissionError(str(exc)) from exc
 

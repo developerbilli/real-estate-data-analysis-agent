@@ -9,8 +9,15 @@ from hitl.auth import create_jwt_token
 
 def test_flask_upload_ownership_and_jwt_auth():
     client = app.test_client()
+    client.post("/api/auth/register", json={"user_id": "alice", "password": "AlicePassword123"})
+    client.post("/api/auth/register", json={"user_id": "bob", "password": "BobPassword123"})
     alice_token = create_jwt_token("alice", role="analyst")
     bob_token = create_jwt_token("bob", role="analyst")
+
+    # Unregistered user with valid JWT is rejected (401)
+    ghost_token = create_jwt_token("ghost_user", role="admin")
+    res_ghost = client.post("/api/analyze", headers={"Authorization": f"Bearer {ghost_token}"}, json={"question": "Test"})
+    assert res_ghost.status_code == 401
 
     # Unauthenticated or X-User-Id spoofing without JWT is rejected (401)
     res_unauth = client.post("/api/analyze", headers={"X-User-Id": "alice"}, json={"question": "Test"})
@@ -66,6 +73,7 @@ def test_flask_upload_ownership_and_jwt_auth():
 
 
 def test_concurrent_flask_analyze_requests():
+    app.test_client().post("/api/auth/register", json={"user_id": "alice", "password": "AlicePassword123"})
     token = create_jwt_token("alice", role="analyst")
 
     def _call(q: str) -> int:
