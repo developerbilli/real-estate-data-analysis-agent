@@ -344,3 +344,24 @@ def test_selected_cleaning_strategy_actually_executes_in_workflow(tmp_path: Path
     assert st_sh.quality_report["valid_count"] == 3
     rec_sh = svc.store.get("dec_task_sh")
     assert rec_sh.selected_action["cleaning_strategy"] == "contract_validation_and_quarantine"
+
+
+def test_phase13_location_provenance_and_rule_based_metadata(tmp_path: Path):
+    from data_prep.unstructured_extractor import extract_project_from_file
+
+    doc = tmp_path / "brochure.txt"
+    doc.write_text(
+        "Header line\n"
+        "Project: Riverfront Park\n"
+        "Location: Ahmedabad, Gujarat\n"
+        "2BHK starting at 1.5 Cr.\n"
+        "Total units: 120\n",
+        encoding="utf-8",
+    )
+    rec = extract_project_from_file(doc)
+    assert rec.extraction_method == "rule_based_regex"
+    assert rec.completeness_score == rec.confidence
+    assert rec.provenance_locations["project_name"] == "line:2"
+    assert rec.provenance_locations["city"] == "line:3"
+    assert rec.provenance_locations["total_units"] == "line:5"
+    assert rec.starting_price_inr == 15_000_000.0
