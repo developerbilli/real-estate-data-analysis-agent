@@ -43,8 +43,19 @@ class MetricCalculator:
 
         meta = METRIC_REGISTRY[metric_name]
         now = datetime.now(timezone.utc).isoformat()
-        filters = filters_applied or {}
+        filters = dict(filters_applied or {})
         limitations: List[str] = []
+
+        # Validate and apply filters before any calculation
+        if filters and unit_rows:
+            sample_cols = set(unit_rows[0].keys())
+            for col in filters:
+                if col not in sample_cols:
+                    raise ValueError(f"Unsupported filter column '{col}' for unit_rows.")
+            unit_rows = [
+                r for r in unit_rows
+                if all(str(r.get(k, "")).strip().lower() == str(v).strip().lower() for k, v in filters.items())
+            ]
 
         value: Optional[float] = None
         status = "ok"

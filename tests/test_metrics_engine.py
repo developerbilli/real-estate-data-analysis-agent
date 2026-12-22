@@ -57,3 +57,22 @@ def test_calculator_provenance():
     with pytest.raises(NotImplementedError):
         calc.compute_metric("total_sales_count", dataset_id="ds_test_v1", unit_rows=units)
 
+
+def test_calculator_applies_filters_before_computation():
+    units = [
+        {"unit_id": "U1", "locality": "Satellite", "availability_status": "Available", "price": 5_000_000, "area_sqft": 1000},
+        {"unit_id": "U2", "locality": "Bopal", "availability_status": "Available", "price": 9_000_000, "area_sqft": 1000},
+    ]
+    calc = MetricCalculator()
+    res = calc.compute_metric(
+        "avg_price",
+        dataset_id="ds_test_v1",
+        unit_rows=units,
+        filters_applied={"locality": "Satellite"},
+    )
+    assert res.value == 5_000_000.0
+    assert res.filters_applied == {"locality": "Satellite"}
+
+    with pytest.raises(ValueError, match="Unsupported filter column"):
+        calc.compute_metric("avg_price", dataset_id="ds_test_v1", unit_rows=units, filters_applied={"bad_col": "x"})
+
