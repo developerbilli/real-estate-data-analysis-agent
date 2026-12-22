@@ -93,7 +93,10 @@ def verify_jwt_token(token: str, secret: str = "") -> Tuple[str, str]:
     iat = payload.get("iat")
     if not isinstance(exp, int) or not isinstance(iat, int):
         raise ValueError("JWT missing integer 'iat' or 'exp' claim.")
-    if exp < int(time.time()):
+    now = int(time.time())
+    if iat > now + 60:
+        raise ValueError("JWT issued in the future.")
+    if exp < now:
         raise ValueError("JWT token has expired.")
     if exp - iat > MAX_TOKEN_LIFETIME_SEC:
         raise ValueError("JWT token lifetime exceeds maximum allowed.")

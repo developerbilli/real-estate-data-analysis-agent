@@ -104,7 +104,11 @@ def _get_owned_dataset(dataset_id: str, user_id: str):
     owner, path_str = row
     if owner != "public" and owner != user_id:
         raise PermissionError(f"User '{user_id}' is not authorized to access dataset '{dataset_id}'.")
-    return Path(path_str), owner
+    resolved = Path(path_str).resolve()
+    allowed_roots = (DEFAULT_DATASET.resolve(), UPLOAD_DIR.resolve())
+    if resolved != allowed_roots[0] and allowed_roots[1] not in resolved.parents:
+        raise PermissionError(f"Dataset '{dataset_id}' path is outside allowed storage.")
+    return resolved, owner
 
 
 @app.route("/health")
@@ -181,12 +185,15 @@ def upload_dataset():
     clean_name = secure_filename(f.filename)
     dest = safe_upload_path(UPLOAD_DIR, f"{dataset_id}_{clean_name}")
     f.save(dest)
-
-    with sqlite3.connect(DATASET_DB_PATH) as conn:
-        conn.execute(
-            "INSERT INTO datasets (dataset_id, owner, path, filename) VALUES (?, ?, ?, ?)",
-            (dataset_id, user_id, str(dest), clean_name),
-        )
+    try:
+        with sqlite3.connect(DATASET_DB_PATH) as conn:
+            conn.execute(
+                "INSERT INTO datasets (dataset_id, owner, path, filename) VALUES (?, ?, ?, ?)",
+                (dataset_id, user_id, str(dest), clean_name),
+            )
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
     return jsonify({"dataset_id": dataset_id, "filename": clean_name})
 
 
