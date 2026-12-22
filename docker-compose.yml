@@ -11,6 +11,11 @@ services:
       - "127.0.0.1:5050:5050"
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
     environment:
       - OLLAMA_MODEL=qwen2.5:7b
       - OLLAMA_URL=http://ollama:11434/api/generate
