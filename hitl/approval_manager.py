@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from .approval_policy import UnauthorizedActionError, requires_approval
+from .auth import verify_jwt_token
 
 ALLOWED_APPROVER_ROLES = {"admin", "approver"}
 
@@ -69,6 +70,19 @@ class ApprovalManager:
         self._requests[req.approval_id] = req
         self._save()
         return req
+
+    def decide_with_token(
+        self,
+        approval_id: str,
+        decision: str,
+        auth_token: str,
+    ) -> ApprovalRequest:
+        """Authenticate approver identity and role from a verified JWT token."""
+        try:
+            user_id, role = verify_jwt_token(auth_token)
+        except ValueError as exc:
+            raise UnauthorizedActionError(f"Invalid approver token: {exc}") from exc
+        return self.decide(approval_id=approval_id, decision=decision, decided_by=user_id, approver_role=role)
 
     def decide(
         self,

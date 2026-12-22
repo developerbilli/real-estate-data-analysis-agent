@@ -101,8 +101,12 @@ class RealEstateWorkflowGraph:
                 action="final_report_publication",
                 reason="Policy requires human approval before publishing final report.",
                 impact="Publishes analytical report.",
-                proposed_changes={"task_id": state.task_id},
+                proposed_changes={"task_id": state.task_id, "dataset_ids": state.dataset_ids},
             )
+            req.dataset_id = state.dataset_ids[0] if state.dataset_ids else None
+            req.dataset_version = 1
+            req.request_id = state.task_id
+            self.approval_manager._save()
             state.pending_approval_id = req.approval_id
             state.current_node = "human_approval"
             state.execution_status = "paused"
@@ -139,7 +143,13 @@ class RealEstateWorkflowGraph:
     def _finalize_report(self, state: AgentState) -> AgentState:
         t0 = time.perf_counter()
         if state.pending_approval_id:
-            self.approval_manager.enforce("final_report_publication", state.pending_approval_id)
+            self.approval_manager.enforce(
+                "final_report_publication",
+                state.pending_approval_id,
+                dataset_id=state.dataset_ids[0] if state.dataset_ids else None,
+                dataset_version=1,
+                request_id=state.task_id,
+            )
 
         state.current_node = "report_generation"
         state.final_report = {

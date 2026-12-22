@@ -76,3 +76,18 @@ def test_approval_binding_cross_action_expiry_and_duplicates():
     with pytest.raises(UnauthorizedActionError, match="expired"):
         mgr.enforce("external_action", approval_id="app_expired")
 
+
+def test_decide_with_verified_jwt_token():
+    from hitl.auth import create_jwt_token
+
+    mgr = ApprovalManager()
+    mgr.create_request(ApprovalRequest(approval_id="app_jwt", action="external_action", reason="R", impact="I"))
+    viewer_tok = create_jwt_token("bob", role="viewer")
+    with pytest.raises(UnauthorizedActionError):
+        mgr.decide_with_token("app_jwt", "approved", viewer_tok)
+
+    admin_tok = create_jwt_token("alice", role="admin")
+    req = mgr.decide_with_token("app_jwt", "approved", admin_tok)
+    assert req.status == "approved"
+    assert mgr.get_audit_log()[-1].decided_by == "alice"
+
