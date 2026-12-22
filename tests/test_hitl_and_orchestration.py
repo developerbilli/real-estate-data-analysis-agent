@@ -57,3 +57,22 @@ def test_workflow_pause_resume_and_idempotency(tmp_path: Path):
     assert rerun.execution_status == "completed"
     assert len(graph.tracer.get_history()) >= 2
 
+
+def test_approval_survives_process_restart(tmp_path: Path):
+    cp_dir = tmp_path / "checkpoints"
+    app_file = tmp_path / "approvals.json"
+
+    mgr1 = ApprovalManager(storage_path=app_file)
+    graph1 = RealEstateWorkflowGraph(checkpointer=DurableCheckpointer(cp_dir), approval_manager=mgr1)
+    paused = graph1.run(AgentState(task_id="task_restart", dataset_ids=["ds_1"], user_query="Test"), require_final_approval=True)
+    assert paused.execution_status == "paused"
+
+    mgr1.decide(paused.pending_approval_id, "approved", decided_by="admin_1", approver_role="admin")
+
+    # Simulate process restart with fresh instances
+    mgr2 = ApprovalManager(storage_path=app_file)
+    graph2 = RealEstateWorkflowGraph(checkpointer=DurableCheckpointer(cp_dir), approval_manager=mgr2)
+    resumed = graph2.resume("task_restart")
+    assert resumed.execution_status == "completed"
+    assert resumed.final_report["status"] == "published"
+
