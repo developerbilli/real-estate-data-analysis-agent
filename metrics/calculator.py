@@ -6,7 +6,10 @@ from typing import Any, Dict, List, Optional
 from .inventory_metrics import compute_inventory_summary
 from .metric_registry import METRIC_REGISTRY, MetricResult
 from .pricing_metrics import compute_pricing_summary
-from .sales_metrics import compute_monthly_sales_and_price_growth, compute_sales_absorption_rate
+from .sales_metrics import (
+    compute_monthly_sales_and_price_growth,
+    compute_period_absorption_rate,
+)
 
 
 IMPLEMENTED_METRICS = {
@@ -76,12 +79,29 @@ class MetricCalculator:
                 status = "insufficient_data"
 
         elif metric_name == "sales_absorption_rate":
-            inv = compute_inventory_summary(unit_rows)
-            value = compute_sales_absorption_rate(inv["sold_units"], float(inv["available_units"]))
-            source_columns = ["unit_id", "availability_status"]
-            if value is None:
-                status = "invalid_denominator"
-                limitations.append("Available inventory denominator is zero.")
+            source_columns = ["transaction_id", "unit_id", "transaction_date"]
+            p_start = filters.get("period_start")
+            p_end = filters.get("period_end")
+            beg_inv = filters.get("beginning_available_inventory")
+            end_inv = filters.get("ending_available_inventory")
+            if not (transaction_rows and p_start and p_end and beg_inv is not None and end_inv is not None):
+                value = None
+                status = "insufficient_data"
+                limitations.append(
+                    "Time-defined absorption requires transaction_rows, period_start, period_end, "
+                    "beginning_available_inventory, and ending_available_inventory."
+                )
+            else:
+                value = compute_period_absorption_rate(
+                    transaction_rows=transaction_rows,
+                    period_start=str(p_start),
+                    period_end=str(p_end),
+                    beginning_available_inventory=float(beg_inv),
+                    ending_available_inventory=float(end_inv),
+                )
+                if value is None:
+                    status = "invalid_denominator"
+                    limitations.append("Average available inventory during period is zero.")
 
         elif metric_name in ("mom_price_change_pct", "monthly_sales_growth_pct"):
             ts = compute_monthly_sales_and_price_growth(transaction_rows or [])

@@ -13,6 +13,24 @@ def compute_sales_absorption_rate(units_sold: int, avg_available_inventory: floa
     return round(ratio * 100.0, 2)
 
 
+def compute_period_absorption_rate(
+    transaction_rows: List[Dict[str, Any]],
+    period_start: str,
+    period_end: str,
+    beginning_available_inventory: float,
+    ending_available_inventory: float,
+) -> Optional[float]:
+    """Compute (Units sold during [period_start, period_end] / Avg available inventory) * 100."""
+    sold_units = {
+        str(t.get("unit_id", "")).strip()
+        for t in transaction_rows
+        if period_start <= str(t.get("transaction_date", "")).strip() <= period_end
+        and str(t.get("unit_id", "")).strip()
+    }
+    avg_available = (float(beginning_available_inventory) + float(ending_available_inventory)) / 2.0
+    return compute_sales_absorption_rate(len(sold_units), avg_available)
+
+
 def compute_sales_by_dimension(
     transaction_rows: List[Dict[str, Any]],
     unit_rows: List[Dict[str, Any]],

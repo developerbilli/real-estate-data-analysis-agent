@@ -6,7 +6,11 @@ from metrics.calculator import MetricCalculator
 from metrics.inventory_metrics import compute_area_wise_inventory, compute_inventory_summary
 from metrics.metric_registry import list_metrics_by_category
 from metrics.pricing_metrics import compute_pricing_summary
-from metrics.sales_metrics import compute_sales_absorption_rate, compute_sales_by_dimension
+from metrics.sales_metrics import (
+    compute_period_absorption_rate,
+    compute_sales_absorption_rate,
+    compute_sales_by_dimension,
+)
 
 
 def test_metric_registry_categories():
@@ -75,4 +79,20 @@ def test_calculator_applies_filters_before_computation():
 
     with pytest.raises(ValueError, match="Unsupported filter column"):
         calc.compute_metric("avg_price", dataset_id="ds_test_v1", unit_rows=units, filters_applied={"bad_col": "x"})
+
+
+def test_time_defined_period_absorption_rate():
+    txns = [
+        {"transaction_id": "T1", "unit_id": "U1", "transaction_date": "2026-01-10"},
+        {"transaction_id": "T2", "unit_id": "U2", "transaction_date": "2026-02-15"},
+        {"transaction_id": "T3", "unit_id": "U3", "transaction_date": "2026-05-01"},  # outside Q1
+    ]
+    rate = compute_period_absorption_rate(
+        transaction_rows=txns,
+        period_start="2026-01-01",
+        period_end="2026-03-31",
+        beginning_available_inventory=20,
+        ending_available_inventory=20,
+    )
+    assert rate == 10.0  # 2 units sold in Q1 / 20 avg available * 100
 
