@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 class AgentState(BaseModel):
     task_id: str
     dataset_ids: List[str] = Field(default_factory=list)
+    dataset_version: int = 1
     user_query: str
     current_node: str = "load_dataset"
     analysis_plan: Optional[Dict[str, Any]] = None

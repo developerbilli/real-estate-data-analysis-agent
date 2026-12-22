@@ -162,7 +162,7 @@
       </div>
       <div class="upload-bar">
         <span>Use your own CSV dataset (optional):</span>
-        <input type="file" id="csvUpload" accept=".csv" onchange="uploadCSV()" />
+        <input type="file" id="csvUpload" accept=".csv,.xlsx" onchange="uploadCSV()" />
       </div>
     </div>
 
@@ -319,7 +319,13 @@
       ul.innerHTML = "";
       items.forEach(item => {
         const li = document.createElement("li");
-        li.textContent = item;
+        if (item && typeof item === "object") {
+          const text = item.recommendation || item.summary || JSON.stringify(item);
+          const ev = [...(item.evidence_metrics || []), ...(item.evidence_risks || [])];
+          li.textContent = ev.length ? `${text} (Evidence: ${ev.join(", ")})` : text;
+        } else {
+          li.textContent = item;
+        }
         ul.appendChild(li);
       });
     }

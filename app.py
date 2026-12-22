@@ -273,7 +273,7 @@ def analyze():
         "pending_approval_id": wf_state.pending_approval_id,
         "insights": [i.get("summary", "") for i in wf_state.insights],
         "risks": [r.get("risk_name", "") for r in wf_state.risks],
-        "recommendations": [],
+        "recommendations": wf_state.recommendations,
         "human_review_items": [],
         "verification": {
             "passed": vr.get("passed", False),

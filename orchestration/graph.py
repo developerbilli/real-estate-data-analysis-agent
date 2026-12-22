@@ -55,6 +55,8 @@ class RealEstateWorkflowGraph:
         if existing and existing.execution_status == "completed":
             return existing
 
+        state.dataset_version = dataset_version
+
         rows = []
         if "load_dataset" not in state.completed_steps:
             t0 = time.perf_counter()
@@ -89,7 +91,26 @@ class RealEstateWorkflowGraph:
                         validated_rows.append(norm)
                     except ValidationError as exc:
                         quarantined.append({"unit_id": r.get("unit_id"), "error": str(exc)})
-                state.quality_report = {"quarantined_count": len(quarantined), "valid_count": len(validated_rows)}
+                gate_decision = self.quality_gate.evaluate(
+                    missing_columns=[],
+                    orphan_ids=[],
+                    uncertain_normalizations=len(quarantined),
+                )
+                state.quality_report = {
+                    "quarantined_count": len(quarantined),
+                    "valid_count": len(validated_rows),
+                    "gate_status": gate_decision.status,
+                }
+                if gate_decision.status == "BLOCKED":
+                    state.verification_result = {
+                        "passed": False,
+                        "status": "BLOCKED",
+                        "failed_layers": ["Layer 1: Data"],
+                        "issues": gate_decision.blocking_reasons,
+                    }
+                    state.execution_status = "blocked"
+                    self.checkpointer.save(state)
+                    return state
                 rows = validated_rows
                 if not rows:
                     state.verification_result = {
@@ -102,9 +123,16 @@ class RealEstateWorkflowGraph:
                     self.checkpointer.save(state)
                     return state
 
+                plan_metrics = [
+                    m for m in (getattr(plan, "metrics_to_compute", None) or [])
+                    if m in self.calculator.IMPLEMENTED_METRICS
+                ]
+                target_metrics = tuple(plan_metrics) if plan_metrics else (
+                    "avg_price", "avg_price_per_sqft", "total_units", "available_units", "sold_units"
+                )
                 computed = [
                     self.calculator.compute_metric(m, dataset_id=state.task_id, unit_rows=rows).model_dump()
-                    for m in ("avg_price", "avg_price_per_sqft", "total_units", "available_units", "sold_units")
+                    for m in target_metrics
                 ]
                 state.metrics = computed
                 risks = self.risk_scorer.evaluate_location_risks(rows, rows)
@@ -135,6 +163,7 @@ class RealEstateWorkflowGraph:
                     unit_rows=rows,
                     reported_metrics=rep_metrics,
                     valid_project_ids=valid_pids,
+                    insight_texts=[i.get("summary", "") for i in state.insights if i.get("summary")],
                 )
                 state.verification_result = v_res.model_dump()
             else:
@@ -149,6 +178,11 @@ class RealEstateWorkflowGraph:
             self.checkpointer.save(state)
 
         next_node = route_after_verification(state)
+        if next_node == "blocked":
+            state.execution_status = "blocked"
+            self.checkpointer.save(state)
+            return state
+
         if (require_final_approval or requires_approval("final_report_publication")) and state.approval_status == "not_required":
             state.approval_status = "pending"
             req = pause_for_human_review(
@@ -159,17 +193,13 @@ class RealEstateWorkflowGraph:
                 impact="Publishes analytical report.",
                 proposed_changes={"task_id": state.task_id, "dataset_ids": state.dataset_ids},
                 dataset_id=state.dataset_ids[0] if state.dataset_ids else None,
-                dataset_version=1,
+                dataset_version=state.dataset_version,
                 request_id=state.task_id,
+                requested_by=requested_by,
             )
             state.pending_approval_id = req.approval_id
             state.current_node = "human_approval"
             state.execution_status = "paused"
-            self.checkpointer.save(state)
-            return state
-
-        if next_node == "blocked":
-            state.execution_status = "blocked"
             self.checkpointer.save(state)
             return state
 
