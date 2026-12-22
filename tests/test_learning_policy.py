@@ -1,7 +1,8 @@
 """Tests for bounded RL policy learner."""
 
 from pathlib import Path
-from learning.policy_bandit import BoundedPolicyLearner
+from learning.decision_record import LearningRecord, LearningRecordStore
+from learning.policy_bandit import BoundedPolicyLearner, compute_composite_reward
 
 
 def test_bounded_policy_learner_prefers_verified_safe_cleaning(tmp_path: Path):
@@ -20,4 +21,27 @@ def test_bounded_policy_learner_prefers_verified_safe_cleaning(tmp_path: Path):
     # Reload from disk to verify persistence
     learner2 = BoundedPolicyLearner(db_path=db_path)
     assert learner2.select_best_action("data_cleaning", "missing_price_30pct", candidates) == "preserve_and_exclude"
+
+
+def test_learning_record_store_and_composite_reward(tmp_path: Path):
+    assert compute_composite_reward(1.0, 1.0, 1.0, 1.0, 1.0, hard_constraint_violated=True) == -1.0
+    assert compute_composite_reward(1.0, 1.0, 1.0, 1.0, 1.0) == 1.0
+
+    store = LearningRecordStore(db_path=tmp_path / "records.db")
+    rec = LearningRecord(
+        decision_id="decision_001",
+        dataset_version=3,
+        business_objective="inventory_risk_analysis",
+        context={"missing_price_percentage": 12.5, "duplicate_percentage": 2.0, "property_type": "residential"},
+        selected_action={"cleaning_strategy": "cohort_based_imputation"},
+        verification={"passed": True, "data_quality_score": 0.94},
+        human_feedback={"accepted": True, "correction_required": False},
+        business_outcome={"observed": False},
+        policy_version="cleaning_policy_v1",
+    )
+    store.save(rec)
+    loaded = store.list_all()
+    assert len(loaded) == 1
+    assert loaded[0].decision_id == "decision_001"
+    assert loaded[0].policy_version == "cleaning_policy_v1"
 

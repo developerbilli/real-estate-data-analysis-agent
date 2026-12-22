@@ -75,3 +75,24 @@ class BoundedPolicyLearner:
         best = max(candidates, key=lambda a: scores.get(a, 0.0))
         return best
 
+
+def compute_composite_reward(
+    analytical_correctness: float,
+    data_quality_improvement: float,
+    business_alignment: float,
+    user_feedback: float,
+    operational_safety: float,
+    hard_constraint_violated: bool = False,
+) -> float:
+    """Compute R = 0.30A + 0.20D + 0.20B + 0.15U + 0.15S, blocking any hard-constraint violation."""
+    if hard_constraint_violated:
+        return -1.0
+    return round(
+        0.30 * analytical_correctness
+        + 0.20 * data_quality_improvement
+        + 0.20 * business_alignment
+        + 0.15 * user_feedback
+        + 0.15 * operational_safety,
+        4,
+    )
+
