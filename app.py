@@ -13,6 +13,7 @@ from werkzeug.utils import secure_filename
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import UnauthorizedActionError
 from hitl.auth import create_jwt_token, get_jwt_secret, hash_password, verify_jwt_token, verify_password
+from learning.feedback_service import FeedbackLearningService
 from hitl.security import authorize_action, safe_upload_path
 from ingestion.storage import DatasetStorage
 from orchestration.checkpointing import DurableCheckpointer
@@ -69,9 +70,14 @@ def _init_dataset_db() -> None:
 
 _init_dataset_db()
 
+feedback_service = FeedbackLearningService(
+    records_db_path=BASE_DIR / "data" / "learning_records.db",
+    policy_db_path=BASE_DIR / "data" / "learning_policy.db",
+)
 workflow_graph = RealEstateWorkflowGraph(
     checkpointer=DurableCheckpointer(BASE_DIR / "data" / "checkpoints"),
     approval_manager=ApprovalManager(storage_path=BASE_DIR / "data" / "checkpoints" / "approvals.json"),
+    feedback_service=feedback_service,
 )
 concurrency_limiter = UserConcurrencyLimiter(max_concurrent_per_user=4)
 MAX_REQUESTS_PER_MINUTE = 30
@@ -377,6 +383,84 @@ def decide_approval(approval_id: str):
         resp["workflow_status"] = resumed_state.execution_status
         resp["final_report"] = resumed_state.final_report
     return jsonify(resp), 200
+
+
+@app.route("/api/feedback/recommendations", methods=["POST"])
+def submit_recommendation_feedback():
+    try:
+        user_id, _role = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    payload = request.get_json(silent=True) or {}
+    decision_id = str(payload.get("decision_id") or "").strip()
+    accepted = payload.get("accepted")
+    if not decision_id or not isinstance(accepted, bool):
+        return jsonify({"error": "decision_id (str) and accepted (bool) are required."}), 400
+    try:
+        ev = feedback_service.record_recommendation_feedback(
+            decision_id=decision_id,
+            accepted=accepted,
+            submitted_by=user_id,
+            tenant_id=user_id,
+            recommendation_id=payload.get("recommendation_id"),
+            notes=str(payload.get("notes") or "")[:500],
+        )
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    return jsonify(ev.model_dump()), 201
+
+
+@app.route("/api/feedback/corrections", methods=["POST"])
+def submit_analyst_correction():
+    try:
+        user_id, role = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    payload = request.get_json(silent=True) or {}
+    decision_id = str(payload.get("decision_id") or "").strip()
+    field_name = str(payload.get("field_name") or "").strip()
+    if not decision_id or not field_name:
+        return jsonify({"error": "decision_id and field_name are required."}), 400
+    # Only admin/approver roles can mark a correction as verified ground truth
+    verified = bool(payload.get("verified", False)) and role in ("admin", "approver")
+    try:
+        ev = feedback_service.record_analyst_correction(
+            decision_id=decision_id,
+            field_name=field_name,
+            original_value=payload.get("original_value"),
+            corrected_value=payload.get("corrected_value"),
+            reason=str(payload.get("reason") or "")[:500],
+            submitted_by=user_id,
+            tenant_id=user_id,
+            verified=verified,
+        )
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    return jsonify(ev.model_dump()), 201
+
+
+@app.route("/api/feedback/dataset", methods=["GET"])
+def get_learning_dataset():
+    try:
+        user_id, role = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    domain = request.args.get("domain") or None
+    only_with_feedback = request.args.get("only_with_feedback", "false").lower() == "true"
+    tenant_scope = None if role == "admin" else user_id
+    dataset = feedback_service.export_learning_dataset(
+        domain=domain,
+        tenant_id=tenant_scope,
+        only_with_feedback=only_with_feedback,
+    )
+    return jsonify({
+        "summary": feedback_service.summary(tenant_id=tenant_scope),
+        "dataset": dataset,
+    }), 200
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Bounded, explainable policy learner separating verified outcomes from human preferences."""
+"""Phase 16: Bounded, explainable contextual bandit learner separating verified outcomes from preferences."""
 
 import math
 import random
@@ -6,6 +6,12 @@ import sqlite3
 import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+
+def scoped_context_key(tenant_id: str, context_key: str) -> str:
+    """Scope context keys by tenant so one organization's preferences never leak into another's."""
+    clean_tenant = (tenant_id or "default").strip() or "default"
+    return f"{clean_tenant}::{context_key}"
 
 
 class BoundedPolicyLearner:
@@ -43,6 +49,10 @@ class BoundedPolicyLearner:
         preference_reward: float = 0.0,
     ) -> None:
         """Record a bounded decision outcome. Verified reward carries 2x weight over subjective preference."""
+        if not math.isfinite(verified_reward):
+            raise ValueError(f"verified_reward must be finite, got {verified_reward}.")
+        if not math.isfinite(preference_reward):
+            raise ValueError(f"preference_reward must be finite, got {preference_reward}.")
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
@@ -57,10 +67,10 @@ class BoundedPolicyLearner:
             )
             conn.commit()
 
-    def select_best_action(self, domain: str, context_key: str, candidates: List[str]) -> str:
-        """Select the highest-scoring candidate action, defaulting to the first candidate if unseen."""
-        if not candidates:
-            raise ValueError("candidates must be non-empty.")
+    def get_action_scores(
+        self, domain: str, context_key: str, candidates: List[str]
+    ) -> Dict[str, Dict[str, float]]:
+        """Return pulls and weighted score breakdown for each candidate action."""
         with self._lock, sqlite3.connect(self.db_path) as conn:
             rows = conn.execute(
                 """
@@ -70,23 +80,57 @@ class BoundedPolicyLearner:
                 """,
                 (domain, context_key),
             ).fetchall()
-        scores: Dict[str, float] = {}
-        for action, pulls, v_sum, p_sum in rows:
-            if pulls > 0:
-                scores[action] = (2.0 * v_sum + p_sum) / pulls
-        best = max(candidates, key=lambda a: scores.get(a, 0.0))
-        return best
+        raw_map = {r[0]: (int(r[1]), float(r[2]), float(r[3])) for r in rows}
+        out: Dict[str, Dict[str, float]] = {}
+        for action in candidates:
+            pulls, v_sum, p_sum = raw_map.get(action, (0, 0.0, 0.0))
+            score = (2.0 * v_sum + p_sum) / pulls if pulls > 0 else 0.0
+            out[action] = {
+                "pulls": pulls,
+                "verified_reward_sum": round(v_sum, 4),
+                "preference_reward_sum": round(p_sum, 4),
+                "score": round(score, 4),
+            }
+        return out
+
+    def rank_candidates(
+        self, domain: str, context_key: str, candidates: List[str]
+    ) -> List[Tuple[str, float]]:
+        """Return candidate actions sorted from highest to lowest learned score."""
+        if not candidates:
+            return []
+        stats = self.get_action_scores(domain, context_key, candidates)
+        return sorted(
+            [(a, stats[a]["score"]) for a in candidates],
+            key=lambda item: item[1],
+            reverse=True,
+        )
+
+    def select_best_action(self, domain: str, context_key: str, candidates: List[str]) -> str:
+        """Select the highest-scoring candidate action, defaulting to the first candidate if unseen."""
+        if not candidates:
+            raise ValueError("candidates must be non-empty.")
+        stats = self.get_action_scores(domain, context_key, candidates)
+        return max(candidates, key=lambda a: stats[a]["score"])
 
     def select_action_with_propensity(
-        self, domain: str, context_key: str, candidates: List[str], epsilon: float = 0.1
+        self,
+        domain: str,
+        context_key: str,
+        candidates: List[str],
+        epsilon: float = 0.1,
+        rng: Optional[random.Random] = None,
     ) -> Tuple[str, float]:
         """Epsilon-greedy contextual bandit selection returning (action, propensity)."""
         if not candidates:
             raise ValueError("candidates must be non-empty.")
+        if not math.isfinite(epsilon) or not (0.0 <= epsilon <= 1.0):
+            raise ValueError(f"epsilon must be finite and in [0.0, 1.0], got {epsilon}.")
+        generator = rng or random
         best = self.select_best_action(domain, context_key, candidates)
         n = len(candidates)
-        if random.random() < epsilon:
-            chosen = random.choice(candidates)
+        if generator.random() < epsilon:
+            chosen = generator.choice(candidates)
             propensity = (1.0 - epsilon) + (epsilon / n) if chosen == best else (epsilon / n)
             return chosen, round(propensity, 4)
         propensity = (1.0 - epsilon) + (epsilon / n)
@@ -121,4 +165,3 @@ def compute_composite_reward(
         + 0.15 * operational_safety,
         4,
     )
-

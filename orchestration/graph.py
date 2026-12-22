@@ -2,7 +2,7 @@
 
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import ValidationError
 
@@ -30,9 +30,15 @@ from .tracing import WorkflowTracer
 class RealEstateWorkflowGraph:
     """Executes the structured 12-phase multi-agent pipeline with pause/resume and idempotency."""
 
-    def __init__(self, checkpointer: DurableCheckpointer, approval_manager: ApprovalManager) -> None:
+    def __init__(
+        self,
+        checkpointer: DurableCheckpointer,
+        approval_manager: ApprovalManager,
+        feedback_service: Optional[Any] = None,
+    ) -> None:
         self.checkpointer = checkpointer
         self.approval_manager = approval_manager
+        self.feedback_service = feedback_service
         self.tracer = WorkflowTracer()
         self.loader = DatasetLoader()
         self.profiler = SchemaProfiler()
@@ -198,6 +204,35 @@ class RealEstateWorkflowGraph:
                 }
             state.completed_steps.append("verification")
             self.tracer.record("verification", "ok", t0)
+            if self.feedback_service is not None:
+                dec_id = f"dec_{state.task_id}"
+                vr = state.verification_result or {}
+                if self.feedback_service.store.get(dec_id) is None:
+                    dq_pct = (
+                        (state.data_profile or {})
+                        .get("eda", {})
+                        .get("categories", {})
+                        .get("data_quality", {})
+                        .get("completeness_pct", 0.0)
+                    )
+                    self.feedback_service.record_decision(
+                        decision_id=dec_id,
+                        dataset_version=state.dataset_version,
+                        business_objective=str((state.analysis_plan or {}).get("intent") or "general_analysis"),
+                        domain="data_cleaning",
+                        context={"query": state.user_query, "dataset_ids": state.dataset_ids},
+                        selected_action={"cleaning_strategy": "contract_validation_and_quarantine"},
+                        available_actions=["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"],
+                        propensity=1.0,
+                        tenant_id=requested_by,
+                    )
+                    self.feedback_service.record_verification_outcome(
+                        decision_id=dec_id,
+                        passed=bool(vr.get("passed", False)),
+                        data_quality_score=max(0.0, min(1.0, float(dq_pct) / 100.0)),
+                        failed_layers=list(vr.get("failed_layers") or []),
+                        hard_constraint_violated=not bool(vr.get("passed", False)),
+                    )
             self.checkpointer.save(state)
 
         next_node = route_after_verification(state)
