@@ -1,5 +1,6 @@
 """Minimal Flask web app with server-side dataset_id resolution and ownership checks."""
 
+import hashlib
 import sqlite3
 import uuid
 from pathlib import Path
@@ -149,8 +150,9 @@ def analyze():
     except (PermissionError, UnauthorizedActionError) as exc:
         return jsonify({"error": str(exc)}), 403
 
+    task_hash = hashlib.sha256(f"{user_id}:{dataset_id}:{question}".encode("utf-8")).hexdigest()[:16]
     wf_state = workflow_graph.run(
-        AgentState(task_id=f"web_{abs(hash((dataset_id, question)))}", dataset_ids=[dataset_id], user_query=question),
+        AgentState(task_id=f"web_{task_hash}", dataset_ids=[dataset_id], user_query=question),
         dataset_path=dataset_path,
     )
     vr = wf_state.verification_result or {"passed": False, "failed_layers": [], "issues": []}
