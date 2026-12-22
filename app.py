@@ -233,6 +233,7 @@ def analyze():
         wf_state = workflow_graph.run(
             AgentState(task_id=f"web_{task_hash}", dataset_ids=[dataset_id], user_query=question),
             dataset_path=dataset_path,
+            require_final_approval=True,
         )
     finally:
         concurrency_limiter.release(user_id)
@@ -269,19 +270,32 @@ def get_approval(approval_id: str):
 
 @app.route("/api/approvals/<approval_id>/decide", methods=["POST"])
 def decide_approval(approval_id: str):
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return jsonify({"error": "Missing Authorization Bearer token."}), 401
-    token = auth_header[len("Bearer "):].strip()
+    try:
+        user_id, current_role = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+
     payload = request.get_json(silent=True) or {}
     decision = str(payload.get("decision") or "").strip()
     try:
-        req = workflow_graph.approval_manager.decide(approval_id, decision, token)
+        req = workflow_graph.approval_manager._decide_internal(
+            approval_id=approval_id,
+            decision=decision,
+            decided_by=user_id,
+            approver_role=current_role,
+        )
+        resumed_state = None
+        if decision == "approved" and req.request_id:
+            resumed_state = workflow_graph.resume(req.request_id)
     except UnauthorizedActionError as exc:
         return jsonify({"error": str(exc)}), 403
     except (KeyError, ValueError) as exc:
         return jsonify({"error": str(exc)}), 400
-    return jsonify(req.model_dump()), 200
+    resp = req.model_dump()
+    if resumed_state is not None:
+        resp["workflow_status"] = resumed_state.execution_status
+        resp["final_report"] = resumed_state.final_report
+    return jsonify(resp), 200
 
 
 if __name__ == "__main__":
