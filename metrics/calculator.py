@@ -49,15 +49,19 @@ class MetricCalculator:
         filters = dict(filters_applied or {})
         limitations: List[str] = []
 
-        # Validate and apply filters before any calculation
-        if filters and unit_rows:
+        # Separate calculation/period parameters from row-level filters
+        period_keys = {"period_start", "period_end", "beginning_available_inventory", "ending_available_inventory"}
+        row_filters = {k: v for k, v in filters.items() if k not in period_keys}
+
+        # Validate and apply row-level filters before any calculation
+        if row_filters and unit_rows:
             sample_cols = set(unit_rows[0].keys())
-            for col in filters:
+            for col in row_filters:
                 if col not in sample_cols:
                     raise ValueError(f"Unsupported filter column '{col}' for unit_rows.")
             unit_rows = [
                 r for r in unit_rows
-                if all(str(r.get(k, "")).strip().lower() == str(v).strip().lower() for k, v in filters.items())
+                if all(str(r.get(k, "")).strip().lower() == str(v).strip().lower() for k, v in row_filters.items())
             ]
 
         value: Optional[float] = None

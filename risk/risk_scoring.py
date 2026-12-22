@@ -1,6 +1,7 @@
 """Rule-based, location-wise, and developer-wise risk scoring."""
 
 from collections import defaultdict
+from datetime import date
 from typing import Any, Dict, List, Optional
 
 from .risk_taxonomy import RiskResult, RiskThresholds
@@ -22,9 +23,9 @@ class RiskScorer:
 
         for u in unit_rows:
             loc = proj_loc.get(str(u.get("project_id", "")), "Unknown")
-            status = str(u.get("availability_status", "")).strip()
+            status = str(u.get("availability_status", "")).strip().lower()
             loc_counts[loc]["total"] += 1
-            if status in ("Available", "Reserved"):
+            if status in ("available", "reserved"):
                 loc_counts[loc]["unsold"] += 1
 
         total_unsold_all = sum(v["unsold"] for v in loc_counts.values())
@@ -74,13 +75,14 @@ class RiskScorer:
     def evaluate_developer_risks(
         self,
         project_rows: List[Dict[str, Any]],
-        current_date: str = "2026-12-22",
+        current_date: Optional[str] = None,
     ) -> List[RiskResult]:
+        ref_date = current_date or date.today().isoformat()
         dev_delayed: Dict[str, int] = defaultdict(int)
         for p in project_rows:
-            status = str(p.get("project_status", "")).strip()
+            status = str(p.get("project_status", "")).strip().lower()
             poss = str(p.get("possession_date", "")).strip()
-            if status != "Completed" and poss and poss < current_date:
+            if status != "completed" and poss and poss < ref_date:
                 dev_delayed[str(p.get("developer_id", "Unknown"))] += 1
 
         risks: List[RiskResult] = []

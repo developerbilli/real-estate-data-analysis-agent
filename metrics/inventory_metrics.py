@@ -8,9 +8,9 @@ from .metric_validator import deduplicate_by_id
 
 def compute_inventory_summary(unit_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     unique_units, dups_removed = deduplicate_by_id(unit_rows, "unit_id")
-    available = sum(1 for r in unique_units if str(r.get("availability_status", "")).strip() == "Available")
-    sold = sum(1 for r in unique_units if str(r.get("availability_status", "")).strip() == "Sold")
-    reserved = sum(1 for r in unique_units if str(r.get("availability_status", "")).strip() == "Reserved")
+    available = sum(1 for r in unique_units if str(r.get("availability_status", "")).strip().lower() == "available")
+    sold = sum(1 for r in unique_units if str(r.get("availability_status", "")).strip().lower() == "sold")
+    reserved = sum(1 for r in unique_units if str(r.get("availability_status", "")).strip().lower() == "reserved")
     other = len(unique_units) - (available + sold + reserved)
     unsold = available + reserved  # Explicit definition: Available + Reserved
 
