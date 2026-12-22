@@ -145,6 +145,7 @@ def register_user():
     if not user_id:
         return jsonify({"error": "user_id is required."}), 400
     try:
+        _check_rate_limit(f"reg:{user_id}")
         pw_hash = hash_password(password)
         with sqlite3.connect(DATASET_DB_PATH) as conn:
             conn.execute(
@@ -163,6 +164,10 @@ def login_user():
     payload = request.get_json(silent=True) or {}
     user_id = str(payload.get("user_id") or "").strip()
     password = str(payload.get("password") or "")
+    try:
+        _check_rate_limit(f"login:{user_id}")
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 429
     with sqlite3.connect(DATASET_DB_PATH) as conn:
         row = conn.execute("SELECT password_hash, role FROM users WHERE user_id = ?", (user_id,)).fetchone()
     if not row or not verify_password(password, row[0]):

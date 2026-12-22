@@ -35,16 +35,16 @@ class SourceValidator:
         if benchmark.unit != actual_unit:
             reasons.append(f"Unit mismatch: benchmark '{benchmark.unit}' vs actual '{actual_unit}'.")
 
-        if actual_property_type and benchmark.property_type:
-            if benchmark.property_type.lower() != actual_property_type.lower():
+        if actual_property_type:
+            if not benchmark.property_type or benchmark.property_type.lower() != actual_property_type.lower():
                 reasons.append(
-                    f"Property type mismatch: benchmark '{benchmark.property_type}' vs actual '{actual_property_type}'."
+                    f"Property type mismatch or missing: benchmark '{benchmark.property_type}' vs actual '{actual_property_type}'."
                 )
 
-        if actual_location and benchmark.location:
-            if benchmark.location.lower() != actual_location.lower():
+        if actual_location:
+            if not benchmark.location or benchmark.location.lower() != actual_location.lower():
                 reasons.append(
-                    f"Location mismatch: benchmark '{benchmark.location}' vs actual '{actual_location}'."
+                    f"Location mismatch or missing: benchmark '{benchmark.location}' vs actual '{actual_location}'."
                 )
 
         if benchmark.price_basis != actual_price_basis:

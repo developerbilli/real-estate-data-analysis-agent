@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import time
+import uuid
 from typing import Dict, Tuple
 
 MIN_JWT_SECRET_LEN = 32
@@ -58,6 +59,7 @@ def create_jwt_token(
             "role": role,
             "iss": get_jwt_issuer(),
             "aud": get_jwt_audience(),
+            "jti": uuid.uuid4().hex,
             "iat": now,
             "exp": now + expires_in_sec,
         }).encode("utf-8")
@@ -111,8 +113,8 @@ def verify_jwt_token(token: str, secret: str = "") -> Tuple[str, str]:
 
 
 def hash_password(password: str, salt: bytes = b"") -> str:
-    if len(password) < 8:
-        raise ValueError("Password must be at least 8 characters long.")
+    if len(password) < 8 or len(password) > 128:
+        raise ValueError("Password must be between 8 and 128 characters long.")
     use_salt = salt or os.urandom(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), use_salt, 100_000)
     return f"{use_salt.hex()}:{dk.hex()}"
