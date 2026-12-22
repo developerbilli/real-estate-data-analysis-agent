@@ -1,7 +1,7 @@
 # Real Estate Market Intelligence & Inventory Analysis Agent — Detailed Technical Report
 
 **Date:** 2026-12-22  
-**Test Suite Status:** 54 / 54 tests passing (`python3 -m pytest -v`, `0.32s`)  
+**Test Suite Status:** 105 / 105 isolated tests passing (`python3 -m pytest --ignore=tests/test_flask_endpoints.py -q`, `0.65s`); `tests/test_flask_endpoints.py` (5 tests) currently fails locally due to corrupted `data/checkpoints/approvals.db` (`database disk image is malformed`).  
 **Workspace:** `/Users/anusurya/Desktop/data analysis agent`
 
 ---
@@ -21,8 +21,8 @@ We built a modular, deterministic-first **Real Estate Market Intelligence & Inve
 ### Phase 2 — Relational Dataset Design & Ingestion (`data/`, `ingestion/`)
 - **Deliverables:** `data/generate_relational_datasets.py`, `data/projects.csv`, `data/units.csv`, `data/transactions.csv`, `ingestion/loader.py`, `ingestion/storage.py`, `ingestion/dataset_registry.py`.
 - **Capabilities:**
-  - `DatasetLoader`: Supports `.csv`, `.xlsx`, `.xls` with 50 MB size limit, encoding detection (`utf-8-sig`, `utf-8`, `latin-1`), and empty-file rejection.
-  - `DatasetStorage`: Immutable versioned storage with SHA-256 checksums and duplicate-upload policies (`return_existing`, `reject`, `new_version`).
+  - `DatasetLoader`: Supports `.csv` and `.xlsx` (streamed via `openpyxl`) with 50 MB size limit, encoding detection (`utf-8-sig`, `utf-8`, `latin-1`), and empty-file rejection; legacy `.xls` is rejected cleanly.
+  - `DatasetStorage`: Transactional SQLite-backed (`metadata.db`) immutable versioned storage with SHA-256 checksums, owner isolation, and duplicate-upload policies (`return_existing`, `reject`, `new_version`).
   - `DatasetRegistry`: Foreign-key validation across `projects`, `units`, and `transactions` (catching injected orphan `UNIT-0005 -> PRJ-999`).
 - **What Did Not / Limitations:** Default datasets are synthetic; `.xlsx` loading requires `openpyxl` at runtime.
 
@@ -81,7 +81,15 @@ We built a modular, deterministic-first **Real Estate Market Intelligence & Inve
 - **Capabilities:** Minimal Flask UI (`http://127.0.0.1:5050`) with `/health`, `/ready`, `/api/upload`, `/api/analyze`; CSV formula-injection protection (`sanitize_csv_cell`); formal `run_evaluation_suite()`; non-root `gunicorn` `Dockerfile`.
 
 ### Post-MVP Market-Intelligence Modules (`intelligence/`)
-- **Deliverables:** `intelligence/geospatial.py` (`haversine_km`), `intelligence/forecasting.py` (`forecast_inventory_depletion` with uncertainty bounds), `intelligence/executive_report.py` (`ExecutiveReport`).
+- **Deliverables:** `intelligence/geospatial.py` (`haversine_km`), `intelligence/forecasting.py` (`estimate_monthly_sales_velocity` from dated sold/transaction records + `forecast_inventory_depletion` returning `insufficient_velocity_data` when history is absent), `intelligence/executive_report.py` (`ExecutiveReport`).
+
+### Phases 13–18 — Autonomous Data Preparation & Adaptive Intelligence (`data_prep/`, `learning/`)
+- **Phase 13 — Autonomous Data Understanding (`data_prep/unstructured_extractor.py`):** `.txt`, `.json`, `.pdf` (optional `PyMuPDF`), `.docx` (optional `python-docx`) extraction into `ExtractedProjectRecord` with field-level provenance and confidence. OCR for scanned documents is not yet implemented.
+- **Phase 14 — Intelligent Data Cleaning (`data_prep/cleaning_pipeline.py`):** 3-level `run_cleaning_pipeline()` (Level 1 auto normalization of status/property type/locality/INR price/area, Level 2 exact vs. conflicting duplicates, ambiguous slash dates, missing fields & IQR outlier flags, Level 3 quarantine for unparseable/non-positive/non-finite/contradictory records) with SHA-256 `dataset_checksum`.
+- **Phase 15 — Autonomous EDA & Feature Engineering (`data_prep/feature_registry.py`, `data_prep/eda_engine.py`):** 8 registered features, leak-free `reference_rows` cohort averages, `validate_features()`, `check_feature_leakage()` (direct, formula, proxy correlation, temporal overlap), 6-category statistical EDA (Pearson/Spearman/OLS slope, cross-tabs, consecutive-month MoM & observed velocity, locality psf, IQR anomalies), `generate_eda_report()`, and `build_analysis_ready_dataset()` wired into `RealEstateWorkflowGraph`.
+- **Phase 16 — Feedback & Preference Learning (`learning/decision_record.py`, `learning/policy_bandit.py`, `learning/feedback_service.py`):** Immutable `LearningRecord` + append-only `feedback_events` SQLite store, tenant-scoped contextual bandit with propensity tracking, hard safety gate, `build_learning_dataset()`, and authenticated Flask endpoints (`/api/feedback/recommendations`, `/api/feedback/corrections`, `/api/feedback/dataset`).
+- **Phase 17 — Offline RL & Policy Optimization (`learning/offline_rl.py`):** `build_historical_decision_dataset()`, conservative `train_offline_policy()` (excluding unsafe actions), `evaluate_policy_offline()` (clipped IPS, SNIPS, Direct Method, ESS, safety gate), and SQLite `PolicyRegistry` with approval, activation, rollback, and audit trail.
+- **Phase 18 — Adaptive Real Estate Intelligence (`learning/adaptive_controller.py`, `app.py`, `orchestration/graph.py`):** `AdaptivePolicyController` defaulting to **`mode="shadow"`** in `app.py` (auto-captures learning records and logs shadow recommendations while executing deterministic baselines), drift monitoring (`keep | investigate | rollback`), automatic rollback, and RBAC-protected `/api/policies/<domain>/{status,promote,rollback}`.
 
 ---
 
@@ -90,3 +98,5 @@ We built a modular, deterministic-first **Real Estate Market Intelligence & Inve
 2. **Pytest Import Path:** Running `pytest` directly failed to resolve local packages; resolved by running `python3 -m pytest -v`.
 3. **URL-Encoded Path Typo:** `normalizers.py` was initially written to a `%20`-encoded path; caught by `pytest` and fixed immediately.
 4. **Test Thresholds:** Adjusted `test_benchmark_governance.py` `period_start` and `eval_suite.py` Z-score threshold (`1.5` for `N=5`) so edge cases matched intended behavior.
+5. **Semantic & Integration Fixes:** Fixed `RiskScorer.evaluate_developer_risks` printing `None` instead of `ref_date`, gated concentration risk to 2+ localities, fixed `evaluate_location_risks(rows)` call in `graph.py`, replaced fabricated `max(1.0, sold_val)` forecasting velocity with `estimate_monthly_sales_velocity(rows)`, integrated `BenchmarkRegistry`/`BenchmarkComparator` into `graph.py` and Layer 3 verification, fixed missing `import json` in `app.py`, propagated `dataset_version` into final publication, added paused-workflow idempotency, and enforced separation of duties (`decided_by != requested_by`).
+6. **Open Local Environment Issue:** `data/checkpoints/approvals.db` is currently malformed (`sqlite3.DatabaseError: database disk image is malformed`), causing the 5 non-isolated tests in `tests/test_flask_endpoints.py` to fail locally until reset or isolated.

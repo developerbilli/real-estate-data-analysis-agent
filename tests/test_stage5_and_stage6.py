@@ -24,10 +24,10 @@ def test_stage5_residential_vs_commercial_segmentation():
 def test_stage6_forecasting_integrated_in_canonical_workflow(tmp_path: Path):
     csv_file = tmp_path / "units_s6.csv"
     csv_file.write_text(
-        "unit_id,project_id,availability_status,price,area_sqft\n"
-        "U1,P1,Available,5000000,1000\n"
-        "U2,P1,Available,5500000,1100\n"
-        "U3,P1,Sold,6000000,1200\n",
+        "unit_id,project_id,availability_status,price,area_sqft,transaction_date\n"
+        "U1,P1,Available,5000000,1000,\n"
+        "U2,P1,Available,5500000,1100,\n"
+        "U3,P1,Sold,6000000,1200,2026-11-15\n",
         encoding="utf-8",
     )
     graph = RealEstateWorkflowGraph(
@@ -39,4 +39,6 @@ def test_stage6_forecasting_integrated_in_canonical_workflow(tmp_path: Path):
         dataset_path=csv_file,
     )
     assert state.forecast_summary is not None
+    assert state.forecast_summary["status"] == "ok"
     assert state.forecast_summary["months_to_deplete"] > 0
+    assert state.forecast_summary["velocity_source"] == "observed_transactions_1m"

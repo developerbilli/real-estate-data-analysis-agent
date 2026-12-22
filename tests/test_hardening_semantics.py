@@ -1,0 +1,250 @@
+"""Regression tests for risk semantics, forecasting honesty, benchmarks, expanded cleaning, EDA stats, and shadow mode."""
+
+from pathlib import Path
+
+from benchmarks.benchmark_registry import Benchmark, BenchmarkRegistry
+from data_prep.cleaning_pipeline import run_cleaning_pipeline
+from data_prep.eda_engine import run_automated_eda
+from hitl.approval_manager import ApprovalManager
+from intelligence.forecasting import estimate_monthly_sales_velocity, forecast_inventory_depletion
+from learning.adaptive_controller import AdaptivePolicyController
+from learning.feedback_service import FeedbackLearningService
+from learning.offline_rl import PolicyRegistry
+from orchestration.checkpointing import DurableCheckpointer
+from orchestration.graph import RealEstateWorkflowGraph
+from orchestration.state import AgentState
+from risk.risk_scoring import RiskScorer
+
+
+def test_risk_scoring_semantics_ref_date_and_single_locality():
+    scorer = RiskScorer()
+    # Developer risk evidence must display resolved ISO date, never 'None'
+    dev_risks = scorer.evaluate_developer_risks(
+        [
+            {"project_id": "P1", "developer_id": "DEV-A", "project_status": "Under Construction", "possession_date": "2024-01-01"},
+            {"project_id": "P2", "developer_id": "DEV-A", "project_status": "Under Construction", "possession_date": "2024-06-01"},
+            {"project_id": "P3", "developer_id": "DEV-A", "project_status": "Under Construction", "possession_date": "2024-09-01"},
+        ]
+    )
+    assert len(dev_risks) == 1
+    assert "None" not in " ".join(dev_risks[0].evidence)
+
+    # Single locality should NOT trigger concentration risk
+    single_loc = [
+        {"unit_id": f"U{i}", "project_id": "P1", "locality": "Bopal", "availability_status": "Available"}
+        for i in range(5)
+    ]
+    risks = scorer.evaluate_location_risks(single_loc)
+    assert any(r.category == "Location risk" for r in risks)
+    assert not any(r.category == "Concentration risk" for r in risks)
+
+
+def test_forecasting_never_fabricates_velocity():
+    no_dates = [{"unit_id": "U1", "availability_status": "Sold"}]
+    vel, src = estimate_monthly_sales_velocity(no_dates)
+    assert vel is None
+    assert src == "insufficient_transaction_history"
+
+    fc_missing = forecast_inventory_depletion(available_units=10, monthly_sales_velocity=vel, velocity_source=src)
+    assert fc_missing.status == "insufficient_velocity_data"
+    assert fc_missing.months_to_deplete is None
+
+    assert forecast_inventory_depletion(available_units=0, monthly_sales_velocity=2.0).status == "depleted"
+    assert forecast_inventory_depletion(available_units=-1, monthly_sales_velocity=2.0).status == "invalid_input"
+
+    dated = [
+        {"unit_id": "U1", "availability_status": "Sold", "transaction_date": "2026-01-10"},
+        {"unit_id": "U2", "availability_status": "Sold", "transaction_date": "2026-02-10"},
+        {"unit_id": "U3", "availability_status": "Sold", "transaction_date": "2026-02-20"},
+        {"unit_id": "U4", "availability_status": "Sold", "transaction_date": "2026-03-05"},
+    ]
+    vel2, src2 = estimate_monthly_sales_velocity(dated)
+    assert vel2 == 1.3333
+    assert src2 == "observed_transactions_3m"
+
+
+def test_workflow_integrates_benchmark_governance_and_comparison(tmp_path: Path):
+    csv_file = tmp_path / "units_bm.csv"
+    csv_file.write_text(
+        "unit_id,project_id,availability_status,price,area_sqft,locality,property_type\n"
+        "U1,P1,Available,6000000,1000,Satellite,Residential\n"
+        "U2,P1,Sold,6000000,1000,Satellite,Residential\n",
+        encoding="utf-8",
+    )
+    reg = BenchmarkRegistry()
+    reg.add(
+        Benchmark(
+            metric_name="avg_price_per_sqft",
+            value=5000.0,
+            unit="INR/sqft",
+            category="internal",
+            location="Satellite",
+            property_type="Residential",
+            source="Internal Verified Q4",
+            period="2026-Q4",
+            sample_size=30,
+            price_basis="transaction",
+        )
+    )
+    graph = RealEstateWorkflowGraph(
+        checkpointer=DurableCheckpointer(tmp_path / "cp"),
+        approval_manager=ApprovalManager(storage_path=tmp_path / "app.db"),
+        benchmark_registry=reg,
+    )
+    state = graph.run(
+        AgentState(task_id="task_bm", dataset_ids=["ds_bm"], user_query="Compare pricing"),
+        dataset_path=csv_file,
+    )
+    assert len(state.benchmarks) == 1
+    assert state.benchmarks[0]["status"] == "compared"
+    assert state.benchmarks[0]["difference_pct"] == 20.0
+    assert state.benchmarks[0]["confidence_tier"] in ("high", "medium", "low")
+
+
+def test_expanded_cleaning_pipeline_checks_duplicates_outliers_and_checksum():
+    raw = [
+        {"unit_id": "U1", "property_type": "res", "locality": "s.g. highway", "availability_status": "available", "price": "50 lakh", "area_sqft": "1000 sqft", "available_units": 10, "total_units": 20},
+        {"unit_id": "U1", "property_type": "res", "locality": "s.g. highway", "availability_status": "available", "price": "50 lakh", "area_sqft": "1000 sqft", "available_units": 10, "total_units": 20},
+        {"unit_id": "U2", "property_type": "comm", "locality": "Bopal", "availability_status": "Sold", "price": 5_500_000, "area_sqft": 1000, "transaction_date": "12/05/26"},
+        {"unit_id": "U2", "property_type": "comm", "locality": "Bopal", "availability_status": "Available", "price": 5_500_000, "area_sqft": 1000},
+        {"unit_id": "U3", "property_type": "res", "locality": "Bopal", "availability_status": "Available", "price": "not_a_price", "area_sqft": 1000},
+        {"unit_id": "U4", "property_type": "res", "locality": "Bopal", "availability_status": "Available", "price": 6_000_000, "area_sqft": 1000, "available_units": 25, "total_units": 20},
+        {"unit_id": "U5", "property_type": "res", "locality": "Bopal", "availability_status": "Available", "price": 50_000_000, "area_sqft": 1000},
+    ]
+    res = run_cleaning_pipeline(raw)
+    assert len(res.dataset_checksum) == 64
+    assert res.quality_summary["quarantined_count"] == 2
+    assert res.quality_summary["exact_duplicates"] == 1
+    assert res.quality_summary["conflicting_duplicates"] == 1
+    assert res.quality_summary["outlier_count"] == 1
+    assert res.cleaned_rows[0]["property_type"] == "Residential"
+    assert res.cleaned_rows[0]["locality"] == "SG Highway"
+    assert any(s["issue"] == "ambiguous_date_format" for s in res.suggested_fixes)
+
+
+def test_eda_advanced_statistical_fields():
+    rows = [
+        {"unit_id": "U1", "price": 4_000_000, "area_sqft": 800, "locality": "Bopal", "availability_status": "Sold", "transaction_date": "2026-01-10"},
+        {"unit_id": "U2", "price": 5_000_000, "area_sqft": 1000, "locality": "Bopal", "availability_status": "Sold", "transaction_date": "2026-02-10"},
+        {"unit_id": "U3", "price": 6_000_000, "area_sqft": 1200, "locality": "Satellite", "availability_status": "Available"},
+        {"unit_id": "U4", "price": 7_000_000, "area_sqft": 1400, "locality": "Satellite", "availability_status": "Available"},
+    ]
+    eda = run_automated_eda(rows)
+    cats = eda["categories"]
+    assert cats["bivariate"]["spearman_price_area_corr"] == 1.0
+    assert cats["bivariate"]["price_vs_area_slope_inr_per_sqft"] == 5000.0
+    assert "Bopal" in cats["geospatial"]["locality_avg_price_per_sqft"]
+    assert cats["time_series"]["observed_monthly_sales_velocity"] == 1.0
+
+
+def test_adaptive_controller_shadow_mode_keeps_baseline_and_logs_recommendation(tmp_path: Path):
+    svc = FeedbackLearningService(records_db_path=tmp_path / "lr.db", policy_db_path=tmp_path / "lp.db")
+    reg = PolicyRegistry(db_path=tmp_path / "reg.db")
+    ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg, mode="shadow")
+
+    decision = ctrl.choose_strategy(
+        domain="data_cleaning",
+        context_key="ctx",
+        candidates=["drop_incomplete", "contract_validation_and_quarantine"],
+        tenant_id="org_x",
+    )
+    assert decision["mode"] == "shadow"
+    assert decision["selected_action"] == "contract_validation_and_quarantine"
+    assert "shadow_recommendation" in decision
+
+    recs = [{"recommendation_type": "r1"}, {"recommendation_type": "r2"}]
+    assert ctrl.personalize_recommendations(recs, "ctx", tenant_id="org_x") == recs
+
+
+def test_phase13_decimal_price_non_inr_and_inventory_warnings():
+    from data_prep.unstructured_extractor import extract_project_entities
+
+    rec = extract_project_entities(
+        "Project: Sky Heights\n"
+        "Location: Pune, Maharashtra\n"
+        "Mixed-use 2BHK and 3BHK units starting at 1.2 Cr.\n"
+        "Total units: 50\n"
+        "Available units: 60\n",
+        source_file="sky.txt",
+    )
+    assert rec.starting_price_inr == 12_000_000.0
+    assert rec.property_type is None  # mixed-use must not force Residential
+    assert "2BHK" in rec.configuration and "3BHK" in rec.configuration
+    assert any("Inconsistent inventory" in w for w in rec.warnings)
+
+    rec_usd = extract_project_entities("Project: Global Tower\nstarting at $500000\n", source_file="g.txt")
+    assert rec_usd.starting_price_inr is None
+    assert any("Non-INR" in w for w in rec_usd.warnings)
+
+
+def test_phase14_unparseable_area_non_inr_negative_units_and_unknown_status():
+    raw = [
+        {"unit_id": "U1", "availability_status": "pending_legal", "price": 5_000_000, "area_sqft": 1000},
+        {"unit_id": "U2", "availability_status": "Available", "price": "$500", "area_sqft": 1000},
+        {"unit_id": "U3", "availability_status": "Available", "price": 5_000_000, "area_sqft": "invalid_area"},
+        {"unit_id": "U4", "availability_status": "Available", "price": 5_000_000, "area_sqft": 1000, "available_units": -2, "total_units": 10},
+    ]
+    res = run_cleaning_pipeline(raw)
+    assert len(res.cleaned_rows) == 1
+    assert len(res.quarantined_rows) == 3
+    issues = {s["issue"] for s in res.suggested_fixes}
+    assert "unknown_availability_status" in issues
+    assert all("fix_id" in s and s["status"] == "pending" for s in res.suggested_fixes)
+
+
+def test_phase17_18_split_ess_sod_and_version_scoped_drift(tmp_path: Path):
+    import pytest
+    from learning.offline_rl import (
+        CandidatePolicy,
+        build_historical_decision_dataset,
+        evaluate_policy_offline,
+        split_decisions_temporal,
+    )
+
+    svc = FeedbackLearningService(records_db_path=tmp_path / "lr.db", policy_db_path=tmp_path / "lp.db")
+    reg = PolicyRegistry(db_path=tmp_path / "reg.db")
+    ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg, mode="active")
+
+    for i in range(6):
+        d = svc.record_decision(
+            decision_id=f"d_{i}", dataset_version=1, business_objective="obj",
+            domain="data_cleaning", context={"context_key": "obj"},
+            selected_action={"cleaning_strategy": "safe_a"},
+            available_actions=["safe_a", "unseen_b"], propensity=1.0,
+            policy_version="v1",
+        )
+        svc.record_verification_outcome(d.decision_id, passed=True, data_quality_score=0.95)
+
+    ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    train, eval_slice = split_decisions_temporal(ds.decisions, train_ratio=0.67)
+    assert len(train) == 4 and len(eval_slice) == 2
+
+    unseen_cand = CandidatePolicy(version="unseen_v1", domain="data_cleaning", default_action="unseen_b")
+    base = CandidatePolicy(version="base_v0", domain="data_cleaning", default_action="safe_a")
+    rep = evaluate_policy_offline(unseen_cand, base, eval_slice, min_ess=5.0)
+    assert any("zero logged overlap" in w for w in rep.warnings)
+    assert any("min_ess" in w for w in rep.warnings)
+    assert rep.recommended_for_promotion is False
+
+    # Separation of duties: actor who registered policy cannot approve it
+    good = CandidatePolicy(version="v2", domain="data_cleaning", default_action="safe_a")
+    good_rep = evaluate_policy_offline(good, CandidatePolicy(version="b", domain="data_cleaning", default_action="other"), eval_slice)
+    good_rep.recommended_for_promotion = True
+    reg.register_candidate(good, good_rep, actor="admin_trainer")
+    with pytest.raises(PermissionError, match="Separation of duties"):
+        reg.approve_policy("data_cleaning", "v2", approved_by="admin_trainer", approver_role="admin")
+    reg.approve_policy("data_cleaning", "v2", approved_by="independent_admin", approver_role="admin")
+    reg.activate_policy("data_cleaning", "v2", actor="independent_admin")
+
+    # Old v1 failure must NOT trigger drift on newly active v2
+    old_fail = svc.record_decision(
+        decision_id="old_v1_fail", dataset_version=1, business_objective="obj",
+        domain="data_cleaning", context={"context_key": "obj"},
+        selected_action={"cleaning_strategy": "safe_a"},
+        available_actions=["safe_a"], propensity=1.0,
+        policy_version="v1",
+    )
+    svc.record_verification_outcome(old_fail.decision_id, passed=False, data_quality_score=0.1, hard_constraint_violated=True)
+    drift_v2 = ctrl.monitor_policy_drift("data_cleaning", window_size=10, min_window_samples=3)
+    assert drift_v2.sample_count == 0
+    assert drift_v2.drift_detected is False

@@ -16,19 +16,29 @@ class RiskScorer:
     def evaluate_location_risks(
         self,
         unit_rows: List[Dict[str, Any]],
-        project_rows: List[Dict[str, Any]],
+        project_rows: Optional[List[Dict[str, Any]]] = None,
     ) -> List[RiskResult]:
-        proj_loc = {str(p.get("project_id", "")): str(p.get("locality", "Unknown")) for p in project_rows}
+        proj_loc: Dict[str, str] = {}
+        if project_rows and project_rows is not unit_rows:
+            for p in project_rows:
+                pid = str(p.get("project_id", ""))
+                loc = str(p.get("locality") or "").strip()
+                if pid and loc:
+                    proj_loc[pid] = loc
+
         loc_counts: Dict[str, Dict[str, int]] = defaultdict(lambda: {"total": 0, "unsold": 0})
 
         for u in unit_rows:
-            loc = proj_loc.get(str(u.get("project_id", "")), "Unknown")
+            pid = str(u.get("project_id", ""))
+            unit_loc = str(u.get("locality") or "").strip()
+            loc = proj_loc.get(pid) or unit_loc or "Unknown"
             status = str(u.get("availability_status", "")).strip().lower()
             loc_counts[loc]["total"] += 1
             if status in ("available", "reserved"):
                 loc_counts[loc]["unsold"] += 1
 
         total_unsold_all = sum(v["unsold"] for v in loc_counts.values())
+        multi_locality = len(loc_counts) >= 2
         risks: List[RiskResult] = []
         idx = 1
 
@@ -54,7 +64,8 @@ class RiskScorer:
                 )
                 idx += 1
 
-            if total_unsold_all > 0:
+            # Concentration risk is only meaningful across 2+ distinct localities
+            if multi_locality and total_unsold_all > 0:
                 conc = counts["unsold"] / total_unsold_all
                 if conc > self.thresholds.concentration_share_threshold:
                     risks.append(
@@ -63,7 +74,9 @@ class RiskScorer:
                             risk_name=f"Inventory concentration in {loc}",
                             category="Concentration risk",
                             severity="medium",
-                            evidence=[f"{loc} holds {conc:.1%} of all unsold inventory."],
+                            evidence=[
+                                f"{loc} holds {conc:.1%} of all unsold inventory ({counts['unsold']}/{total_unsold_all} units across {len(loc_counts)} localities)."
+                            ],
                             impact="Portfolio exposure heavily concentrated in one locality.",
                             confidence=0.85,
                             recommended_action="Diversify upcoming launches across other localities.",
@@ -95,7 +108,7 @@ class RiskScorer:
                         category="Developer risk",
                         severity="medium",
                         evidence=[
-                            f"{count} non-completed project(s) have possession_date < {current_date}.",
+                            f"{count} non-completed project(s) have possession_date < {ref_date}.",
                             "Note: Delays alone do not establish financial distress.",
                         ],
                         impact="Possession timeline slippage may affect buyer confidence.",
@@ -104,4 +117,3 @@ class RiskScorer:
                     )
                 )
         return risks
-

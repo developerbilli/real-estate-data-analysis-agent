@@ -29,9 +29,13 @@ class AdaptivePolicyController:
         self,
         feedback_service: FeedbackLearningService,
         policy_registry: PolicyRegistry,
+        mode: str = "shadow",
     ) -> None:
+        if mode not in ("shadow", "active"):
+            raise ValueError(f"AdaptivePolicyController mode must be 'shadow' or 'active', got {mode!r}.")
         self.feedback_service = feedback_service
         self.policy_registry = policy_registry
+        self.mode = mode
 
     def choose_strategy(
         self,
@@ -40,8 +44,9 @@ class AdaptivePolicyController:
         candidates: List[str],
         tenant_id: str = "default",
         epsilon: float = 0.1,
+        baseline_action: str = "contract_validation_and_quarantine",
     ) -> Dict[str, Any]:
-        """Use the active approved offline RL policy if present; otherwise fall back to contextual bandit."""
+        """Select strategy. In 'shadow' mode, executes baseline while logging learned policy recommendation."""
         if not candidates:
             raise ValueError("candidates must be non-empty.")
 
@@ -50,7 +55,7 @@ class AdaptivePolicyController:
             action = active.select_action(context_key)
             if action in candidates:
                 prob = active.action_probability(context_key, action)
-                return {
+                learned_choice: Dict[str, Any] = {
                     "domain": domain,
                     "tenant_id": tenant_id,
                     "context_key": context_key,
@@ -60,16 +65,39 @@ class AdaptivePolicyController:
                     "policy_version": active.version,
                     "source": "active_policy",
                 }
+            else:
+                learned_choice = self.feedback_service.select_action(
+                    domain=domain, context_key=context_key, candidates=candidates,
+                    tenant_id=tenant_id, epsilon=epsilon,
+                )
+                learned_choice["source"] = "bandit_fallback"
+        else:
+            learned_choice = self.feedback_service.select_action(
+                domain=domain,
+                context_key=context_key,
+                candidates=candidates,
+                tenant_id=tenant_id,
+                epsilon=epsilon,
+            )
+            learned_choice["source"] = "bandit_fallback"
 
-        bandit_choice = self.feedback_service.select_action(
-            domain=domain,
-            context_key=context_key,
-            candidates=candidates,
-            tenant_id=tenant_id,
-            epsilon=epsilon,
-        )
-        bandit_choice["source"] = "bandit_fallback"
-        return bandit_choice
+        if self.mode == "shadow":
+            safe_baseline = baseline_action if baseline_action in candidates else candidates[0]
+            return {
+                "domain": domain,
+                "tenant_id": tenant_id,
+                "context_key": context_key,
+                "selected_action": safe_baseline,
+                "propensity": 1.0,
+                "available_actions": list(candidates),
+                "policy_version": f"baseline_shadow_over_{learned_choice['policy_version']}",
+                "source": "shadow_baseline",
+                "mode": "shadow",
+                "shadow_recommendation": learned_choice,
+            }
+
+        learned_choice["mode"] = "active"
+        return learned_choice
 
     def personalize_recommendations(
         self,
@@ -77,9 +105,11 @@ class AdaptivePolicyController:
         business_objective: str,
         tenant_id: str = "default",
     ) -> List[Dict[str, Any]]:
-        """Re-rank recommendations for tenant and objective without altering factual evidence fields."""
+        """In 'active' mode, re-rank recommendations; in 'shadow' mode, preserve deterministic order."""
         if not recommendations:
             return []
+        if self.mode == "shadow":
+            return list(recommendations)
         return self.feedback_service.rank_recommendations(
             recommendations=recommendations,
             business_objective=business_objective,
@@ -93,11 +123,17 @@ class AdaptivePolicyController:
         drop_threshold: float = 0.2,
         safety_threshold: float = 0.05,
         window_size: int = 20,
+        min_window_samples: int = 3,
     ) -> DriftReport:
-        """Detect reward degradation and safety-violation spikes over the most recent decision window."""
+        """Detect reward degradation and safety-violation spikes scoped strictly to the active policy version."""
         active = self.policy_registry.get_active_policy(domain)
         ds = build_historical_decision_dataset(self.feedback_service.store, domain=domain)
-        recent = ds.decisions[-window_size:] if window_size > 0 else ds.decisions
+        scoped = (
+            [d for d in ds.decisions if d.policy_version == active.version]
+            if active is not None
+            else ds.decisions
+        )
+        recent = scoped[-window_size:] if window_size > 0 else scoped
 
         if not recent:
             return DriftReport(
@@ -106,13 +142,27 @@ class AdaptivePolicyController:
                 sample_count=0,
                 baseline_mean_reward=baseline_mean_reward,
                 recent_mean_reward=None,
-                reasons=["No logged decisions with propensities in window yet."],
+                reasons=["No logged decisions for active policy version in window yet."],
             )
 
         recent_mean = round(mean(d.reward for d in recent), 4)
         reward_drop = round(baseline_mean_reward - recent_mean, 4)
         viol_count = sum(1 for d in recent if d.hard_constraint_violated)
         viol_rate = round(viol_count / len(recent), 4)
+
+        if len(recent) < min_window_samples:
+            return DriftReport(
+                domain=domain,
+                active_policy_version=active.version if active else None,
+                sample_count=len(recent),
+                baseline_mean_reward=baseline_mean_reward,
+                recent_mean_reward=recent_mean,
+                reward_drop=reward_drop,
+                recent_safety_violation_rate=viol_rate,
+                drift_detected=False,
+                recommended_action="keep",
+                reasons=[f"Insufficient sample count ({len(recent)} < min_window_samples={min_window_samples}) to trigger drift action."],
+            )
 
         reasons: List[str] = []
         action = "keep"
@@ -157,6 +207,7 @@ class AdaptivePolicyController:
         drop_threshold: float = 0.2,
         safety_threshold: float = 0.05,
         window_size: int = 20,
+        min_window_samples: int = 3,
     ) -> Dict[str, Any]:
         """Monitor drift and automatically roll back to fallback_version when rollback is triggered."""
         report = self.monitor_policy_drift(
@@ -165,6 +216,7 @@ class AdaptivePolicyController:
             drop_threshold=drop_threshold,
             safety_threshold=safety_threshold,
             window_size=window_size,
+            min_window_samples=min_window_samples,
         )
         rolled_back = False
         active_version = report.active_policy_version
@@ -183,3 +235,4 @@ class AdaptivePolicyController:
             "rolled_back": rolled_back,
             "active_policy_version": active_version,
         }
+

@@ -80,6 +80,7 @@ policy_registry = PolicyRegistry(db_path=BASE_DIR / "data" / "policy_registry.db
 adaptive_controller = AdaptivePolicyController(
     feedback_service=feedback_service,
     policy_registry=policy_registry,
+    mode="shadow",
 )
 workflow_graph = RealEstateWorkflowGraph(
     checkpointer=DurableCheckpointer(BASE_DIR / "data" / "checkpoints"),

@@ -2,10 +2,13 @@
 
 import time
 from pathlib import Path
+from dataclasses import asdict
 from typing import Any, Optional
 
 from pydantic import ValidationError
 
+from benchmarks.benchmark_registry import BenchmarkRegistry
+from benchmarks.comparator import BenchmarkComparator
 from data_prep.eda_engine import build_analysis_ready_dataset
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import requires_approval
@@ -14,7 +17,7 @@ from ingestion.contracts import UnitRecordContract
 from ingestion.loader import DatasetLoader
 from insights.insight_agent import InsightAgent
 from insights.recommendation_engine import RecommendationEngine
-from intelligence.forecasting import forecast_inventory_depletion
+from intelligence.forecasting import estimate_monthly_sales_velocity, forecast_inventory_depletion
 from metrics.calculator import MetricCalculator
 from planning.planner import AnalyticalPlanner
 from profiling.profiler import SchemaProfiler
@@ -36,11 +39,14 @@ class RealEstateWorkflowGraph:
         approval_manager: ApprovalManager,
         feedback_service: Optional[Any] = None,
         adaptive_controller: Optional[Any] = None,
+        benchmark_registry: Optional[BenchmarkRegistry] = None,
     ) -> None:
         self.checkpointer = checkpointer
         self.approval_manager = approval_manager
         self.feedback_service = feedback_service
         self.adaptive_controller = adaptive_controller
+        self.benchmark_registry = benchmark_registry or BenchmarkRegistry()
+        self.benchmark_comparator = BenchmarkComparator()
         self.tracer = WorkflowTracer()
         self.loader = DatasetLoader()
         self.profiler = SchemaProfiler()
@@ -159,7 +165,26 @@ class RealEstateWorkflowGraph:
                     for m in target_metrics
                 ]
                 state.metrics = computed
-                risks = self.risk_scorer.evaluate_location_risks(rows, rows)
+                # Benchmark governance & comparison
+                metrics_lookup = {m["metric_name"]: m for m in computed if "metric_name" in m}
+                bm_results = []
+                avg_psf_metric = metrics_lookup.get("avg_price_per_sqft")
+                if avg_psf_metric and avg_psf_metric.get("value") is not None:
+                    matching = [
+                        b for b in self.benchmark_registry.list_all()
+                        if b.metric_name == "avg_price_per_sqft"
+                    ]
+                    chosen_bm = matching[0] if matching else None
+                    comp = self.benchmark_comparator.compare(
+                        actual_value=float(avg_psf_metric["value"]),
+                        actual_unit=avg_psf_metric.get("unit") or "INR/sqft",
+                        benchmark=chosen_bm,
+                        actual_location=rows[0].get("locality") if rows else None,
+                        actual_property_type=rows[0].get("property_type") if rows else None,
+                    )
+                    bm_results.append(asdict(comp))
+                state.benchmarks = bm_results
+                risks = self.risk_scorer.evaluate_location_risks(rows)
                 state.risks = [r.model_dump() for r in risks]
             state.completed_steps.append("metrics_analysis")
             self.tracer.record("metrics_analysis", "ok", t0)
@@ -187,11 +212,12 @@ class RealEstateWorkflowGraph:
                 )
             state.recommendations = recs
             avail_val = (metrics_map.get("available_units") or {}).get("value")
-            sold_val = (metrics_map.get("sold_units") or {}).get("value")
-            if avail_val is not None and sold_val is not None:
+            if avail_val is not None:
+                obs_velocity, vel_source = estimate_monthly_sales_velocity(rows)
                 fc = forecast_inventory_depletion(
                     available_units=int(avail_val),
-                    monthly_sales_velocity=max(1.0, float(sold_val)),
+                    monthly_sales_velocity=obs_velocity,
+                    velocity_source=vel_source,
                 )
                 state.forecast_summary = fc.model_dump()
             state.completed_steps.append("insight_generation")
@@ -204,11 +230,13 @@ class RealEstateWorkflowGraph:
             if rows and state.metrics and "unit_id" in rows[0]:
                 rep_metrics = {m["metric_name"]: m["value"] for m in state.metrics if m.get("value") is not None}
                 valid_pids = {str(r.get("project_id", "")) for r in rows}
+                bm_tiers = [b.get("confidence_tier") for b in state.benchmarks if b.get("confidence_tier")]
                 v_res = self.verifier.verify_all(
                     unit_rows=rows,
                     reported_metrics=rep_metrics,
                     valid_project_ids=valid_pids,
                     insight_texts=[i.get("summary", "") for i in state.insights if i.get("summary")],
+                    benchmark_tier=bm_tiers[0] if bm_tiers else None,
                 )
                 state.verification_result = v_res.model_dump()
             else:

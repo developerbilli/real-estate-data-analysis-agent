@@ -1,66 +1,56 @@
 # Real Estate Market Intelligence & Inventory Analysis Agent — Project Summary Report
 
 **Date:** December 22, 2026  
-**Repository:** `developerbilli/real-estate-data-analysis-agent` (branches `security-hardening` & `main`, commit `85171ca`)  
-**Verification Status:** `79/79` tests passing (`python3 -m pytest -v`)
+**Repository:** `developerbilli/real-estate-data-analysis-agent` (branches `security-hardening` & `main`)  
+**Verification Status:** `105/105` isolated tests passing (`python3 -m pytest --ignore=tests/test_flask_endpoints.py -q` in `0.65s`). Note: the 5 tests in `tests/test_flask_endpoints.py` currently fail locally due to a corrupted `data/checkpoints/approvals.db` file (`database disk image is malformed`).
 
 ---
 
 ## 1. What We Created
 
-We built a full-stack, 12-phase **Real Estate Market Intelligence & Inventory Analysis Agent**—plus foundational **Autonomous Data Preparation** and **Bounded Reinforcement Learning** subsystems—with a unified execution pipeline shared between the CLI (`main.py`) and the Flask web application (`app.py`):
+We built an end-to-end **Real Estate Market Intelligence & Inventory Analysis Agent** spanning Phases 1–18, centered on a single canonical `RealEstateWorkflowGraph` shared by both the CLI (`main.py`) and Flask web app (`app.py`):
 
-- **Ingestion & Data Contracts (`ingestion/`)**:
-  - `DatasetLoader` supporting `.csv` and `.xlsx` (with legacy `.xls` explicitly rejected).
-  - `UnitRecordContract`, `ProjectRecordContract`, and `TransactionRecordContract` (Pydantic) for schema validation, currency/area/date normalization, and quarantine of malformed records.
-  - `DatasetStorage` backed by a transactional SQLite registry (`metadata.db`, `dataset_versions` table) with SHA-256 checksums, version tracking, and owner isolation.
-- **Autonomous Data Preparation Engine (`data_prep/`)**:
-  - `FEATURE_REGISTRY` and `engineer_features()` (`price_per_sqft`, `inventory_ratio`, `price_segment`) with formulas, units, and business interpretations.
-  - `run_automated_eda()` for structured data-quality, univariate, and geospatial summaries.
-- **Profiling & Quality Gate (`profiling/`)**:
-  - `SchemaProfiler` and `DataQualityGate` integrated into `RealEstateWorkflowGraph` to block critical schema/FK failures and flag outliers.
-- **Planning, Deterministic Metrics & Forecasting (`planning/`, `metrics/`, `intelligence/`)**:
-  - `AnalyticalPlanner` driving `MetricCalculator` from `plan.metrics_to_compute` (with row-filter vs. period-parameter separation and reconciliation checks).
-  - `forecast_inventory_depletion()` integrated into `RealEstateWorkflowGraph` (`state.forecast_summary`).
-- **Benchmarks & Risk Intelligence (`benchmarks/`, `risk/`)**:
-  - `SourceValidator` enforcing benchmark comparability (location, property type, period, sample size, freshness) and `RiskScorer` for location and developer risk evaluation.
-- **Insights, Recommendations & LLM Guard (`insights/`)**:
-  - `InsightAgent` (Ollama with deterministic fallback), `RecommendationEngine`, and `llm_guard.py` enforcing structured `InsightOutput`, evidence-ID validation, and numerical claim-to-evidence validation.
-- **Bounded RL & Policy Improvement (`learning/`)**:
-  - `BoundedPolicyLearner` (SQLite-backed contextual bandit) weighting verified rewards (2x) above subjective human preferences (1x).
-  - `compute_composite_reward()` ($R = 0.30A + 0.20D + 0.20B + 0.15U + 0.15S$) with a hard-constraint safety gate.
-  - `LearningRecord` and `LearningRecordStore` (SQLite) capturing context, selected action, verification, human feedback, and policy version.
-- **Multi-Layer Verification & Orchestration (`verification/`, `orchestration/`)**:
-  - `LayeredVerifier` receiving `insight_texts` and verifying data, calculation, analytical, insight, and permission layers before approval creation.
-  - `RealEstateWorkflowGraph` with `DurableCheckpointer`, `WorkflowTracer`, pause/resume, `dataset_version` propagation, and `requested_by` binding.
-- **Security, Auth & Human-in-the-Loop (`hitl/`, `app.py`, `templates/index.html`)**:
-  - App-managed user registration/login/logout (`/api/auth/register`, `/api/auth/login`, `/api/auth/logout`) with Bearer JWT authentication, SQLite-backed `jti` token revocation, and shared SQLite rate limiting.
-  - `ApprovalManager` (SQLite-backed) with action, dataset, version, and requester bindings, plus frontend login/register, `.csv`/`.xlsx` upload, analysis, recommendations, and approval decision UI.
-- **Deployment & CI (`Dockerfile`, `docker-compose.yml`, `.github/workflows/ci.yml`)**:
-  - Non-root Docker container, read-only root filesystem, dropped capabilities, required `APP_JWT_SECRET`, and GitHub Actions CI.
+- **Ingestion & Data Contracts (`ingestion/`, `profiling/`)**:
+  - `DatasetLoader` (`.csv` and `.xlsx`, rejecting legacy `.xls`), Pydantic `UnitRecordContract` / `ProjectRecordContract` / `TransactionRecordContract`, transactional SQLite `DatasetStorage` (SHA-256 checksums, versioning, owner isolation), `SchemaProfiler`, and `DataQualityGate`.
+- **Autonomous Data Preparation (`data_prep/`, Phases 13–15)**:
+  - **Phase 13** (`unstructured_extractor.py`): `.txt`, `.json`, `.pdf` (optional `PyMuPDF`), and `.docx` (optional `python-docx`) extraction returning `ExtractedProjectRecord` with field-level provenance and confidence.
+  - **Phase 14** (`cleaning_pipeline.py`): 3-level `run_cleaning_pipeline()` — Level 1 auto normalization (status, property type, locality via `normalize_locality`, INR price, area), Level 2 suggestions (exact vs. conflicting duplicates, ambiguous slash dates, missing fields, IQR price outliers), Level 3 quarantine (unparseable/non-positive/non-finite values, `available_units > total_units`) — with SHA-256 `dataset_checksum`.
+  - **Phase 15** (`feature_registry.py`, `eda_engine.py`): 8-feature `FEATURE_REGISTRY` (`price_per_sqft`, `inventory_ratio`, `sold_units`, `inventory_pressure`, `price_segment`, `project_age_months`, `locality_price_deviation_pct`, `completion_risk_level`), leak-free `reference_rows`, `validate_features()`, `check_feature_leakage()` (direct, formula, proxy correlation, temporal overlap), statistical 6-category EDA (Pearson/Spearman/OLS slope, cross-tabs, consecutive-month MoM & velocity, locality psf, IQR anomalies), `generate_eda_report()`, and `build_analysis_ready_dataset()`.
+- **Deterministic Metrics, Benchmarks, Risk & Forecasting (`planning/`, `metrics/`, `benchmarks/`, `risk/`, `intelligence/`)**:
+  - Plan-driven `MetricCalculator` with row-filter vs. period-parameter separation and reconciliation checks.
+  - `BenchmarkRegistry` + `BenchmarkComparator` integrated directly into `RealEstateWorkflowGraph` (`state.benchmarks`) and Layer 3 verification (`benchmark_tier`).
+  - Fixed `RiskScorer` semantics (unit-level locality resolution when `project_rows` is omitted, single-locality concentration guard, resolved ISO `ref_date` in developer-delay evidence).
+  - Honest forecasting (`estimate_monthly_sales_velocity()` from dated sold/transaction records only; `forecast_inventory_depletion()` returns `insufficient_velocity_data` when history is absent rather than fabricating velocity from cumulative `sold_units`).
+- **Insights, Recommendations & Verification (`insights/`, `verification/`)**:
+  - `InsightAgent` (Ollama + deterministic fallback), `RecommendationEngine` (returned by `/api/analyze` and rendered with evidence in `templates/index.html`), `llm_guard.py` (structured `InsightOutput`, evidence-ID checks, numerical claim validation), and 5-layer `LayeredVerifier` receiving `insight_texts` and `benchmark_tier`.
+- **Feedback, Offline RL & Adaptive Intelligence (`learning/`, Phases 16–18)**:
+  - **Phase 16** (`decision_record.py`, `policy_bandit.py`, `feedback_service.py`): immutable `LearningRecord`, append-only `feedback_events` table, `build_learning_dataset()`, tenant-scoped `BoundedPolicyLearner` with propensity tracking, hard safety gate, and authenticated Flask endpoints (`/api/feedback/recommendations`, `/api/feedback/corrections`, `/api/feedback/dataset`).
+  - **Phase 17** (`offline_rl.py`): `build_historical_decision_dataset()`, conservative `train_offline_policy()` (excluding unsafe actions), `evaluate_policy_offline()` (clipped IPS, SNIPS, Direct Method, ESS, safety gate), and SQLite `PolicyRegistry` (approval, promotion, rollback, audit log).
+  - **Phase 18** (`adaptive_controller.py`): `AdaptivePolicyController` defaulting to **`mode="shadow"`** in `app.py` (records learning data and shadow recommendations automatically while keeping deterministic baselines live), drift monitoring (`keep | investigate | rollback`), automatic rollback, and RBAC-protected `/api/policies/<domain>/{status,promote,rollback}`.
+- **Security, Auth & HITL (`hitl/`, `app.py`, `templates/index.html`, Docker & CI)**:
+  - App-managed registration/login/logout with required `APP_JWT_SECRET`, SQLite `jti` revocation, shared SQLite rate limiting, separation-of-duties enforcement (`decided_by != requested_by`), `dataset_version` propagation through approval and finalization, paused-workflow idempotency, verification-before-approval ordering, and `.csv`/`.xlsx` upload UI.
 
 ---
 
 ## 2. What We Achieved
 
-- **Unified Canonical Pipeline:** Both `main.py` and `app.py` execute `RealEstateWorkflowGraph` end-to-end with `DataQualityGate`, plan-driven `MetricCalculator`, `RecommendationEngine`, `forecast_inventory_depletion`, and `LayeredVerifier`.
-- **Closed Critical Security & Integration Gaps:**
-  - Replaced header-based identity with JWT Bearer authentication, `jti` revocation, and shared SQLite rate limiting.
-  - Bound approvals to `action`, `dataset_id`, `dataset_version`, and `requested_by`, and enforced verification-before-approval ordering.
-  - Returned actual `recommendations` from `/api/analyze` and rendered them with evidence in `templates/index.html`.
-- **Verified Reliability:** All **79 automated tests** pass (`79 passed in 0.57s`), and all changes are pushed and synced on GitHub (`85171ca`).
+- **Unified Execution & Correct Semantics:** CLI and web share `RealEstateWorkflowGraph`; quality gate, Phase 15 EDA/features, benchmark comparison, risk semantics, honest velocity forecasting, recommendations, and 5-layer verification all run in the same pipeline.
+- **Security & Governance Hardening:** Closed JWT revocation (`import json`), hardcoded `dataset_version=1`, paused-workflow idempotency, and self-approval separation-of-duties gaps; added SQLite rate limiting and RBAC-protected policy governance APIs.
+- **Safe Adaptive Foundations:** Automatic learning-record capture runs in `shadow` mode so real operational data can be collected and evaluated offline (IPS/SNIPS/DM) without altering live analytical outputs.
 
 ---
 
 ## 3. What Business Purpose It Serves
 
-- **Reliable Real Estate Portfolio & Market Intelligence:** Enables analysts and developers to upload property/unit/transaction datasets and obtain deterministic, reconciled KPIs (available/sold/unsold inventory, average/median price, price per sq. ft., absorption rate, MoM trends, and depletion forecasts).
-- **Risk & Benchmark Governance:** Prevents misleading decisions by flagging stale or incomparable benchmarks, quarantining malformed/conflicting unit records, and scoring location/developer concentration risks.
-- **Auditability & Adaptive Decision Support:** Ensures high-stakes analytical reports require verified calculations and human approval tied to the exact dataset version, while bounded RL records verified outcomes to improve future cleaning, feature, and recommendation choices.
+- **Auditable Real Estate Analytics:** Produces deterministic, reconciled inventory, pricing, benchmark, risk, and depletion-forecast outputs across residential and commercial portfolios.
+- **Honest Uncertainty Handling:** Refuses to fabricate market benchmarks, MoM changes across missing months, or depletion forecasts without dated transaction history.
+- **Controlled Decision Support:** Enforces human approval bound to exact dataset versions and separation of duties while preserving immutable learning/audit trails.
 
 ---
 
-## 4. What More Is Left To Do
+## 4. Known Gaps & Next Steps
 
-- **Stage 4 Remaining Hardening:** Upgrade `hitl/auth.py` to `argon2-cffi` (when installed in target runtime), pin `Dockerfile` base image by SHA-256 digest, and add categorized `pytest` reporting in CI.
-- **Phases 13–18 Expansion:** Add unstructured PDF/DOCX/OCR ingestion, multi-level reversible cleaning pipelines, offline RL policy evaluation, and pilot validation with real-world company datasets.
+1. **Reset corrupted local DB:** Reset local `data/checkpoints/approvals.db` (or migrate `tests/test_flask_endpoints.py` to isolated `tmp_path` fixtures so tests never touch local runtime state).
+2. **Production Hardening:** Install/switch to `argon2-cffi` password hashing in `hitl/auth.py`, pin `Dockerfile` base image digest and CI action SHAs, and add categorized `pytest` reporting in CI.
+3. **Phase 13+ Data Expansion:** Add OCR for scanned PDFs/images and validate against real-world (non-synthetic) developer datasets with domain analysts.
+4. **Live LLM & Shadow Evaluation:** Enable live Ollama inference behind `llm_guard.py` when deployed with a reachable model host, and review shadow-mode learning datasets before promoting any learned policy to `active`.

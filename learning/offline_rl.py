@@ -295,11 +295,26 @@ def _evaluate_policy_ope(
     return round(ips, 4), round(snips, 4), round(dm, 4), round(ess, 2), safety_violations
 
 
+def split_decisions_temporal(
+    decisions: Sequence[HistoricalDecision],
+    train_ratio: float = 0.7,
+) -> Tuple[List[HistoricalDecision], List[HistoricalDecision]]:
+    """Split historical decisions into non-overlapping train/eval slices to prevent in-sample OPE leakage."""
+    if not (0.1 <= train_ratio <= 0.9):
+        raise ValueError("train_ratio must be in [0.1, 0.9].")
+    items = list(decisions)
+    if len(items) < 2:
+        return items, []
+    cut = max(1, min(len(items) - 1, int(len(items) * train_ratio)))
+    return items[:cut], items[cut:]
+
+
 def evaluate_policy_offline(
     candidate: CandidatePolicy,
     baseline: CandidatePolicy,
     decisions: Sequence[HistoricalDecision],
     max_weight: float = 10.0,
+    min_ess: float = 0.0,
 ) -> OfflineEvaluationReport:
     """Compare candidate policy against baseline offline using IPS, SNIPS, DM, ESS, and safety gate."""
     domain_decisions = [d for d in decisions if d.domain == candidate.domain]
@@ -345,12 +360,23 @@ def evaluate_policy_offline(
     dm_imp = round(dm_c - dm_b, 4)
     passed_safety = viol_c == 0
 
+    # Check if candidate places probability mass on actions never observed in eval data
+    observed_pairs = {(d.context_key, d.logged_action) for d in domain_decisions}
+    unobserved_support = any(
+        (d.context_key, candidate.select_action(d.context_key)) not in observed_pairs
+        for d in domain_decisions
+    )
+    if unobserved_support:
+        warnings.append("Candidate selects at least one action with zero logged overlap in evaluation data.")
     if ess_c < min(5.0, len(domain_decisions) * 0.5):
         warnings.append(f"Low effective sample size (ESS={ess_c}); IPS/SNIPS variance may be high.")
+    if min_ess > 0.0 and ess_c < min_ess:
+        warnings.append(f"ESS ({ess_c}) below required min_ess ({min_ess}).")
     if not passed_safety:
         warnings.append(f"Candidate policy places positive probability on {viol_c} unsafe historical decision(s).")
 
-    recommended = passed_safety and (snips_imp > 0.0 or dm_imp > 0.0) and (snips_imp >= 0.0)
+    ess_ok = ess_c >= min_ess if min_ess > 0.0 else True
+    recommended = passed_safety and ess_ok and (snips_imp > 0.0 or dm_imp > 0.0) and (snips_imp >= 0.0)
     return OfflineEvaluationReport(
         domain=candidate.domain,
         candidate_version=candidate.version,
@@ -480,6 +506,13 @@ class PolicyRegistry:
         entry = self.get_version(domain, version)
         if not entry:
             raise KeyError(f"Policy '{domain}:{version}' not found.")
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            reg_row = conn.execute(
+                "SELECT actor FROM policy_audit_log WHERE domain = ? AND version = ? AND action = 'registered' LIMIT 1",
+                (domain, version),
+            ).fetchone()
+        if reg_row and reg_row[0] == approved_by:
+            raise PermissionError("Separation of duties violation: policy registrar cannot approve their own policy.")
         eval_rep: Optional[OfflineEvaluationReport] = entry["evaluation"]
         if eval_rep is None or not eval_rep.passed_safety_gate:
             raise ValueError(f"Policy '{domain}:{version}' failed safety gate and cannot be approved.")

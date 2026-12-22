@@ -17,13 +17,13 @@ from orchestration.graph import RealEstateWorkflowGraph
 from orchestration.state import AgentState
 
 
-def _setup_controller(tmp_path: Path):
+def _setup_controller(tmp_path: Path, mode: str = "active"):
     svc = FeedbackLearningService(
         records_db_path=tmp_path / "lr.db",
         policy_db_path=tmp_path / "lp.db",
     )
     reg = PolicyRegistry(db_path=tmp_path / "reg.db")
-    ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg)
+    ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg, mode=mode)
     return svc, reg, ctrl
 
 
@@ -215,3 +215,4 @@ def test_phase18_policy_governance_api_isolated(tmp_path: Path, monkeypatch):
     res_rb = client.post("/api/policies/data_cleaning/rollback", headers=hdr_admin, json={"target_version": "v1", "reason": "Test rollback"})
     assert res_rb.status_code == 200
     assert res_rb.get_json()["policy"]["version"] == "v1"
+

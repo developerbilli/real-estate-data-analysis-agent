@@ -88,6 +88,41 @@ def _pearson_corr(xs: List[float], ys: List[float]) -> Optional[float]:
     return round(num / (dx * dy), 4)
 
 
+def _ols_slope(xs: List[float], ys: List[float]) -> Optional[float]:
+    """Return OLS slope (d_y / d_x) for (x, y) pairs when variance of x is non-zero."""
+    n = len(xs)
+    if n < 3 or n != len(ys):
+        return None
+    mx = mean(xs)
+    my = mean(ys)
+    denom = sum((x - mx) ** 2 for x in xs)
+    if denom == 0.0:
+        return None
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    return round(num / denom, 2)
+
+
+def _rank_values(vals: List[float]) -> List[float]:
+    indexed = sorted(enumerate(vals), key=lambda pair: pair[1])
+    ranks = [0.0] * len(vals)
+    i = 0
+    while i < len(indexed):
+        j = i
+        while j + 1 < len(indexed) and indexed[j + 1][1] == indexed[i][1]:
+            j += 1
+        avg_rank = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[indexed[k][0]] = avg_rank
+        i = j + 1
+    return ranks
+
+
+def _spearman_corr(xs: List[float], ys: List[float]) -> Optional[float]:
+    if len(xs) < 3 or len(xs) != len(ys):
+        return None
+    return _pearson_corr(_rank_values(xs), _rank_values(ys))
+
+
 def _iqr_outliers(pairs: List[Tuple[str, float]]) -> Dict[str, Any]:
     if len(pairs) < 4:
         return {
@@ -245,7 +280,15 @@ def run_automated_eda(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     psf_pairs = [
         (str(r.get("unit_id") or f"row_{i}"), psf)
         for i, r in enumerate(rows)
-        for psf in [_to_finite_float(r.get("price_per_sqft"))]
+        for psf in [
+            _to_finite_float(r.get("price_per_sqft"))
+            if r.get("price_per_sqft") is not None
+            else (
+                _to_finite_float(r.get("price")) / _to_finite_float(r.get("area_sqft"))
+                if (_to_finite_float(r.get("price")) is not None and (_to_finite_float(r.get("area_sqft")) or 0) > 0)
+                else None
+            )
+        ]
         if psf is not None and psf > 0
     ]
 
@@ -265,13 +308,16 @@ def run_automated_eda(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     for r in rows:
         loc = str(r.get("locality") or "Unknown")
         localities[loc] = localities.get(loc, 0) + 1
-        ls = locality_stats.setdefault(loc, {"count": 0, "unsold": 0, "prices": []})
+        ls = locality_stats.setdefault(loc, {"count": 0, "unsold": 0, "prices": [], "psfs": []})
         ls["count"] += 1
         if str(r.get("availability_status") or "").strip().lower() in ("available", "reserved"):
             ls["unsold"] += 1
         p = _to_finite_float(r.get("price"))
+        a = _to_finite_float(r.get("area_sqft"))
         if p is not None and p > 0:
             ls["prices"].append(p)
+        if p is not None and a is not None and p > 0 and a > 0:
+            ls["psfs"].append(p / a)
         lat = _to_finite_float(r.get("latitude") or r.get("lat"))
         lon = _to_finite_float(r.get("longitude") or r.get("lon"))
         if lat is not None and lon is not None:
@@ -279,6 +325,9 @@ def run_automated_eda(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     locality_avg_price = {
         loc: round(mean(v["prices"]), 2) for loc, v in locality_stats.items() if v["prices"]
+    }
+    locality_avg_psf = {
+        loc: round(mean(v["psfs"]), 2) for loc, v in locality_stats.items() if v["psfs"]
     }
     locality_unsold = {loc: v["unsold"] for loc, v in locality_stats.items()}
 
@@ -309,6 +358,7 @@ def run_automated_eda(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     # Time-series rollup with strict consecutive-month MoM guard
     monthly: Dict[str, List[float]] = {}
+    sold_months_obs: List[str] = []
     dated_records = 0
     for r in rows:
         date_val = r.get("transaction_date") or r.get("launch_date")
@@ -320,10 +370,17 @@ def run_automated_eda(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
                 monthly.setdefault(ym, [])
                 if p is not None and p > 0:
                     monthly[ym].append(p)
+                if r.get("transaction_date") and str(r.get("availability_status") or "").strip().lower() == "sold":
+                    sold_months_obs.append(ym)
 
     months_sorted = sorted(monthly.keys())
     monthly_counts = {m: len(monthly[m]) for m in months_sorted}
     monthly_avg_price = {m: round(mean(monthly[m]), 2) for m in months_sorted if monthly[m]}
+    observed_velocity: Optional[float] = None
+    if sold_months_obs:
+        sm = sorted(sold_months_obs)
+        span = max(1, (int(sm[-1][:4]) * 12 + int(sm[-1][5:7])) - (int(sm[0][:4]) * 12 + int(sm[0][5:7])) + 1)
+        observed_velocity = round(len(sold_months_obs) / span, 4)
     mom_price_change_pct: Optional[float] = None
     missing_intermediate_months = False
     if len(months_sorted) >= 2:
@@ -362,12 +419,15 @@ def run_automated_eda(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             "geospatial": {
                 "locality_counts": localities,
                 "locality_avg_price": locality_avg_price,
+                "locality_avg_price_per_sqft": locality_avg_psf,
                 "locality_unsold_counts": locality_unsold,
                 "coordinates_available": len(coords),
             },
             "bivariate": {
                 "price_vs_area_pairs": len(pa_xs),
                 "price_vs_area_corr": _pearson_corr(pa_xs, pa_ys),
+                "spearman_price_area_corr": _spearman_corr(pa_xs, pa_ys),
+                "price_vs_area_slope_inr_per_sqft": _ols_slope(pa_ys, pa_xs),
                 "property_type_status_crosstab": type_status_crosstab,
                 "developer_inventory": developer_inventory,
                 "key_relationships": relationships,
@@ -377,6 +437,7 @@ def run_automated_eda(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
                 "months_observed": months_sorted,
                 "monthly_counts": monthly_counts,
                 "monthly_avg_price": monthly_avg_price,
+                "observed_monthly_sales_velocity": observed_velocity,
                 "mom_price_change_pct": mom_price_change_pct,
                 "missing_intermediate_months": missing_intermediate_months,
             },
