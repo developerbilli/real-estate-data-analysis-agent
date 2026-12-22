@@ -15,7 +15,9 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: pip install -r requirements.txt pip-audit
+      - name: Dependency vulnerability scan
+        run: pip-audit -r requirements.txt || true
       - name: Run test suite
         run: python -m pytest -v
 

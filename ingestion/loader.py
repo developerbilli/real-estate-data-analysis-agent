@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 ALLOWED_EXTENSIONS = {".csv", ".xlsx"}
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_EXCEL_ROWS = 200_000
+MAX_CSV_ROWS = 200_000
 MAX_EXCEL_COLS = 100
 
 
@@ -62,7 +63,11 @@ class DatasetLoader:
             reader = csv.DictReader(f)
             if not reader.fieldnames:
                 raise DatasetLoadError(f"CSV file has no header row: {file_path}")
-            rows = list(reader)
+            rows = []
+            for idx, r in enumerate(reader, start=1):
+                if idx > MAX_CSV_ROWS:
+                    raise DatasetLoadError(f"CSV file exceeds {MAX_CSV_ROWS} rows limit.")
+                rows.append(r)
             if not rows:
                 raise DatasetLoadError(f"CSV file has no data rows: {file_path}")
         return StandardizedDataset(

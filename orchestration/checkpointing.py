@@ -1,24 +1,33 @@
 """Durable JSON checkpointer for workflow persistence and idempotency."""
 
 import json
+import os
+import re
 from pathlib import Path
 from typing import Optional
 
 from .state import AgentState
 
+SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
 
 class DurableCheckpointer:
-    """Persists AgentState to disk so workflows can pause and resume safely."""
+    """Persists AgentState atomically to disk so workflows can pause and resume safely."""
 
     def __init__(self, checkpoint_dir: Path) -> None:
         self.checkpoint_dir = checkpoint_dir
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     def _path(self, task_id: str) -> Path:
+        if not SAFE_TASK_ID_RE.match(task_id):
+            raise ValueError(f"Invalid task_id '{task_id}': must match [A-Za-z0-9_-]+.")
         return self.checkpoint_dir / f"{task_id}.json"
 
     def save(self, state: AgentState) -> None:
-        self._path(state.task_id).write_text(state.model_dump_json(indent=2), encoding="utf-8")
+        target = self._path(state.task_id)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+        os.replace(tmp, target)
 
     def load(self, task_id: str) -> Optional[AgentState]:
         p = self._path(task_id)
