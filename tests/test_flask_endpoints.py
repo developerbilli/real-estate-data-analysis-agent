@@ -123,11 +123,13 @@ def test_app_managed_register_and_login():
     # Another analyst cannot retrieve charlie_sec's approval
     client.post("/api/auth/register", json={"user_id": "dave_sec", "password": "StrongPassword123"})
     dave_token = client.post("/api/auth/login", json={"user_id": "dave_sec", "password": "StrongPassword123"}).get_json()["access_token"]
+    import uuid
     from app import workflow_graph
     from hitl.approval_manager import ApprovalRequest
+    app_id = f"app_charlie_{uuid.uuid4().hex[:6]}"
     workflow_graph.approval_manager.create_request(
         ApprovalRequest(
-            approval_id="app_charlie_only",
+            approval_id=app_id,
             action="final_report_publication",
             reason="Test",
             impact="High",
@@ -137,5 +139,5 @@ def test_app_managed_register_and_login():
             requested_by="charlie_sec",
         )
     )
-    r_get_dave = client.get("/api/approvals/app_charlie_only", headers={"Authorization": f"Bearer {dave_token}"})
+    r_get_dave = client.get(f"/api/approvals/{app_id}", headers={"Authorization": f"Bearer {dave_token}"})
     assert r_get_dave.status_code == 403
