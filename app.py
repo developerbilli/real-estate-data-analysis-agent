@@ -39,10 +39,17 @@ def _init_dataset_db() -> None:
                 dataset_id TEXT PRIMARY KEY,
                 owner TEXT NOT NULL,
                 path TEXT NOT NULL,
-                filename TEXT NOT NULL
+                filename TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                checksum TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(datasets)").fetchall()}
+        if "version" not in cols:
+            conn.execute("ALTER TABLE datasets ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+        if "checksum" not in cols:
+            conn.execute("ALTER TABLE datasets ADD COLUMN checksum TEXT NOT NULL DEFAULT ''")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -97,19 +104,19 @@ def _require_authenticated_user():
 def _get_owned_dataset(dataset_id: str, user_id: str):
     with sqlite3.connect(DATASET_DB_PATH) as conn:
         row = conn.execute(
-            "SELECT owner, path FROM datasets WHERE dataset_id = ?",
+            "SELECT owner, path, version FROM datasets WHERE dataset_id = ?",
             (dataset_id,),
         ).fetchone()
     if not row:
         raise KeyError(f"Dataset '{dataset_id}' not found.")
-    owner, path_str = row
+    owner, path_str, version = row
     if owner != "public" and owner != user_id:
         raise PermissionError(f"User '{user_id}' is not authorized to access dataset '{dataset_id}'.")
     resolved = Path(path_str).resolve()
     allowed_roots = (DEFAULT_DATASET.resolve(), UPLOAD_DIR.resolve())
     if resolved != allowed_roots[0] and allowed_roots[1] not in resolved.parents:
         raise PermissionError(f"Dataset '{dataset_id}' path is outside allowed storage.")
-    return resolved, owner
+    return resolved, owner, int(version)
 
 
 @app.route("/health")
@@ -186,16 +193,22 @@ def upload_dataset():
     clean_name = secure_filename(f.filename)
     dest = safe_upload_path(UPLOAD_DIR, f"{dataset_id}_{clean_name}")
     f.save(dest)
+    checksum = DatasetStorage.compute_checksum(dest)
     try:
         with sqlite3.connect(DATASET_DB_PATH) as conn:
+            prev_ver = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM datasets WHERE owner = ? AND filename = ?",
+                (user_id, clean_name),
+            ).fetchone()[0]
+            version = int(prev_ver) + 1
             conn.execute(
-                "INSERT INTO datasets (dataset_id, owner, path, filename) VALUES (?, ?, ?, ?)",
-                (dataset_id, user_id, str(dest), clean_name),
+                "INSERT INTO datasets (dataset_id, owner, path, filename, version, checksum) VALUES (?, ?, ?, ?, ?, ?)",
+                (dataset_id, user_id, str(dest), clean_name, version, checksum),
             )
     except Exception:
         dest.unlink(missing_ok=True)
         raise
-    return jsonify({"dataset_id": dataset_id, "filename": clean_name})
+    return jsonify({"dataset_id": dataset_id, "filename": clean_name, "version": version, "checksum": checksum})
 
 
 @app.route("/api/analyze", methods=["POST"])
@@ -215,7 +228,7 @@ def analyze():
 
     dataset_id = payload.get("dataset_id") or "ds_default"
     try:
-        dataset_path, owner = _get_owned_dataset(dataset_id, user_id)
+        dataset_path, owner, dataset_version = _get_owned_dataset(dataset_id, user_id)
         authorize_action(role=role, action="run_analysis", dataset_owner=user_id if owner == "public" else owner, actor=user_id)
     except KeyError as exc:
         return jsonify({"error": str(exc)}), 404
@@ -235,6 +248,7 @@ def analyze():
             dataset_path=dataset_path,
             require_final_approval=True,
             requested_by=user_id,
+            dataset_version=dataset_version,
         )
     finally:
         concurrency_limiter.release(user_id)

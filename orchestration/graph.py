@@ -45,6 +45,7 @@ class RealEstateWorkflowGraph:
         dataset_path: Optional[Path] = None,
         require_final_approval: bool = False,
         requested_by: str = "agent",
+        dataset_version: int = 1,
     ) -> AgentState:
         # Idempotency: if already completed, return persisted state without re-running
         existing = self.checkpointer.load(state.task_id)
