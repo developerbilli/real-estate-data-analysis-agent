@@ -5,6 +5,10 @@ from flask import Flask, jsonify, render_template, request
 from werkzeug.utils import secure_filename
 
 from agents.orchestrator import RealEstateOrchestrator
+from hitl.approval_manager import ApprovalManager
+from orchestration.checkpointing import DurableCheckpointer
+from orchestration.graph import RealEstateWorkflowGraph
+from orchestration.state import AgentState
 
 app = Flask(__name__)
 
@@ -14,6 +18,10 @@ UPLOAD_DIR = BASE_DIR / "data" / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 orchestrator = RealEstateOrchestrator()
+workflow_graph = RealEstateWorkflowGraph(
+    checkpointer=DurableCheckpointer(BASE_DIR / "data" / "checkpoints"),
+    approval_manager=ApprovalManager(),
+)
 
 
 @app.route("/health")
@@ -59,9 +67,14 @@ def analyze():
         return jsonify({"error": "Dataset file not found."}), 404
 
     report = orchestrator.answer_question(dataset_path, question)
+    wf_state = workflow_graph.run(
+        AgentState(task_id=f"web_{abs(hash(question))}", dataset_ids=[dataset_path.name], user_query=question),
+        dataset_path=dataset_path,
+    )
     return jsonify({
         "question": report.question,
         "plan": report.plan,
+        "workflow_status": wf_state.execution_status,
         "insights": report.insights,
         "risks": report.risks,
         "recommendations": report.recommendations,
