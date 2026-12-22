@@ -4,9 +4,12 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from pydantic import ValidationError
+
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import requires_approval
 from hitl.human_review import pause_for_human_review
+from ingestion.contracts import UnitRecordContract
 from ingestion.loader import DatasetLoader
 from insights.insight_agent import InsightAgent
 from insights.recommendation_engine import RecommendationEngine
@@ -74,6 +77,31 @@ class RealEstateWorkflowGraph:
             if plan:
                 state.analysis_plan = plan.model_dump()
             if "unit_id" in rows[0] and "availability_status" in rows[0]:
+                validated_rows = []
+                quarantined = []
+                for r in rows:
+                    try:
+                        c = UnitRecordContract(**r)
+                        norm = dict(r)
+                        norm["availability_status"] = c.availability_status.capitalize()
+                        norm["price"] = float(c.price)
+                        norm["area_sqft"] = c.area_sqft
+                        validated_rows.append(norm)
+                    except ValidationError as exc:
+                        quarantined.append({"unit_id": r.get("unit_id"), "error": str(exc)})
+                state.quality_report = {"quarantined_count": len(quarantined), "valid_count": len(validated_rows)}
+                rows = validated_rows
+                if not rows:
+                    state.verification_result = {
+                        "passed": False,
+                        "status": "BLOCKED",
+                        "failed_layers": ["Layer 1: Data"],
+                        "issues": ["All uploaded unit rows failed UnitRecordContract validation."],
+                    }
+                    state.execution_status = "blocked"
+                    self.checkpointer.save(state)
+                    return state
+
                 computed = [
                     self.calculator.compute_metric(m, dataset_id=state.task_id, unit_rows=rows).model_dump()
                     for m in ("avg_price", "avg_price_per_sqft", "total_units", "available_units", "sold_units")
