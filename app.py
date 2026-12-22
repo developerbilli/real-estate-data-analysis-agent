@@ -1,5 +1,6 @@
 """Minimal Flask web app with server-side dataset_id resolution and ownership checks."""
 
+import sqlite3
 import uuid
 from pathlib import Path
 from typing import Dict, Any
@@ -22,10 +23,29 @@ DEFAULT_DATASET = BASE_DIR / "data" / "real_estate_inventory.csv"
 UPLOAD_DIR = BASE_DIR / "data" / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-# Server-side dataset repository mapping dataset_id -> {owner, path, filename}
-DATASET_REPOSITORY: Dict[str, Dict[str, Any]] = {
-    "ds_default": {"owner": "public", "path": DEFAULT_DATASET, "filename": DEFAULT_DATASET.name}
-}
+DATASET_DB_PATH = BASE_DIR / "data" / "checkpoints" / "datasets.db"
+DATASET_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _init_dataset_db() -> None:
+    with sqlite3.connect(DATASET_DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS datasets (
+                dataset_id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                path TEXT NOT NULL,
+                filename TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO datasets (dataset_id, owner, path, filename) VALUES (?, ?, ?, ?)",
+            ("ds_default", "public", str(DEFAULT_DATASET), DEFAULT_DATASET.name),
+        )
+
+
+_init_dataset_db()
 
 workflow_graph = RealEstateWorkflowGraph(
     checkpointer=DurableCheckpointer(BASE_DIR / "data" / "checkpoints"),
@@ -44,13 +64,18 @@ def _require_authenticated_user():
         raise PermissionError(str(exc)) from exc
 
 
-def _get_owned_dataset(dataset_id: str, user_id: str) -> Path:
-    entry = DATASET_REPOSITORY.get(dataset_id)
-    if not entry:
+def _get_owned_dataset(dataset_id: str, user_id: str):
+    with sqlite3.connect(DATASET_DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT owner, path FROM datasets WHERE dataset_id = ?",
+            (dataset_id,),
+        ).fetchone()
+    if not row:
         raise KeyError(f"Dataset '{dataset_id}' not found.")
-    if entry["owner"] != "public" and entry["owner"] != user_id:
+    owner, path_str = row
+    if owner != "public" and owner != user_id:
         raise PermissionError(f"User '{user_id}' is not authorized to access dataset '{dataset_id}'.")
-    return entry["path"]
+    return Path(path_str), owner
 
 
 @app.route("/health")
@@ -91,11 +116,11 @@ def upload_dataset():
     dest = safe_upload_path(UPLOAD_DIR, f"{dataset_id}_{clean_name}")
     f.save(dest)
 
-    DATASET_REPOSITORY[dataset_id] = {
-        "owner": user_id,
-        "path": dest,
-        "filename": clean_name,
-    }
+    with sqlite3.connect(DATASET_DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO datasets (dataset_id, owner, path, filename) VALUES (?, ?, ?, ?)",
+            (dataset_id, user_id, str(dest), clean_name),
+        )
     return jsonify({"dataset_id": dataset_id, "filename": clean_name})
 
 
@@ -116,8 +141,7 @@ def analyze():
 
     dataset_id = payload.get("dataset_id") or "ds_default"
     try:
-        dataset_path = _get_owned_dataset(dataset_id, user_id)
-        owner = DATASET_REPOSITORY[dataset_id]["owner"]
+        dataset_path, owner = _get_owned_dataset(dataset_id, user_id)
         authorize_action(role=role, action="run_analysis", dataset_owner=user_id if owner == "public" else owner, actor=user_id)
     except KeyError as exc:
         return jsonify({"error": str(exc)}), 404
