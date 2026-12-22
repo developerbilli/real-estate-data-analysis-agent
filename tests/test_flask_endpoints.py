@@ -31,14 +31,27 @@ def test_flask_upload_ownership_and_jwt_auth():
     )
     assert res_path.status_code == 400
 
-    # Reject non-CSV upload
+    # Reject unsupported executable upload
     res_bad = client.post(
         "/api/upload",
         headers={"Authorization": f"Bearer {alice_token}"},
-        data={"file": (io.BytesIO(b"bad"), "notes.txt")},
+        data={"file": (io.BytesIO(b"MZ"), "malware.exe")},
         content_type="multipart/form-data",
     )
     assert res_bad.status_code == 400
+
+    # Supported unstructured .txt upload returns extracted record
+    res_txt = client.post(
+        "/api/upload",
+        headers={"Authorization": f"Bearer {alice_token}"},
+        data={"file": (io.BytesIO(b"Project: Green Valley\nLocation: Ahmedabad, Gujarat\nTotal units: 40\n"), "notes.txt")},
+        content_type="multipart/form-data",
+    )
+    assert res_txt.status_code == 200
+    txt_body = res_txt.get_json()
+    assert txt_body["kind"] == "unstructured_document"
+    assert txt_body["extracted_record"]["project_name"] == "Green Valley"
+    assert txt_body["extracted_record"]["total_units"] == 40
 
     # Valid CSV upload by alice (unit-level schema)
     csv_bytes = (
