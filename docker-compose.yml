@@ -17,6 +17,7 @@ services:
     tmpfs:
       - /tmp
     environment:
+      - APP_JWT_SECRET=${APP_JWT_SECRET:?Set APP_JWT_SECRET in .env}
       - OLLAMA_MODEL=qwen2.5:7b
       - OLLAMA_URL=http://ollama:11434/api/generate
     volumes:

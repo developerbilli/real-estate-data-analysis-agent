@@ -234,6 +234,7 @@ def analyze():
             AgentState(task_id=f"web_{task_hash}", dataset_ids=[dataset_id], user_query=question),
             dataset_path=dataset_path,
             require_final_approval=True,
+            requested_by=user_id,
         )
     finally:
         concurrency_limiter.release(user_id)
@@ -242,6 +243,7 @@ def analyze():
         "question": wf_state.user_query,
         "plan": wf_state.completed_steps,
         "workflow_status": wf_state.execution_status,
+        "pending_approval_id": wf_state.pending_approval_id,
         "insights": [i.get("summary", "") for i in wf_state.insights],
         "risks": [r.get("risk_name", "") for r in wf_state.risks],
         "recommendations": [],

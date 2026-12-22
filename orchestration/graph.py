@@ -43,6 +43,7 @@ class RealEstateWorkflowGraph:
         state: AgentState,
         dataset_path: Optional[Path] = None,
         require_final_approval: bool = False,
+        requested_by: str = "agent",
     ) -> AgentState:
         # Idempotency: if already completed, return persisted state without re-running
         existing = self.checkpointer.load(state.task_id)
@@ -128,6 +129,7 @@ class RealEstateWorkflowGraph:
                 dataset_id=state.dataset_ids[0] if state.dataset_ids else None,
                 dataset_version=1,
                 request_id=state.task_id,
+                requested_by=requested_by,
             )
             state.pending_approval_id = req.approval_id
             state.current_node = "human_approval"
@@ -176,6 +178,7 @@ class RealEstateWorkflowGraph:
                 dataset_id=state.dataset_ids[0] if state.dataset_ids else None,
                 dataset_version=1,
                 request_id=state.task_id,
+                requested_by=requested_by,
             )
 
         state.current_node = "report_generation"

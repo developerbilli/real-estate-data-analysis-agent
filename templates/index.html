@@ -175,6 +175,17 @@
         </div>
       </div>
 
+      <div id="approvalCard" class="card hidden">
+        <p class="section-title">Pending Approval</p>
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <span id="approvalText" style="font-size:0.88rem; color:var(--muted);"></span>
+          <div style="display:flex; gap:8px;">
+            <button onclick="decideApproval('approved')">Approve</button>
+            <button onclick="decideApproval('rejected')" style="background:#991b1b;">Reject</button>
+          </div>
+        </div>
+      </div>
+
       <div class="card">
         <p class="section-title">Key Insights</p>
         <ul id="insightsList"></ul>
@@ -199,6 +210,7 @@
 
   <script>
     let activeDatasetId = null;
+    let pendingApprovalId = null;
     let authToken = sessionStorage.getItem("authToken") || null;
     let authUser = sessionStorage.getItem("authUser") || null;
 
@@ -348,6 +360,32 @@
       } else {
         reviewCard.classList.add("hidden");
       }
+
+      const appCard = document.getElementById("approvalCard");
+      if (data.pending_approval_id) {
+        pendingApprovalId = data.pending_approval_id;
+        appCard.classList.remove("hidden");
+        document.getElementById("approvalText").textContent = `Approval ID: ${pendingApprovalId} (${data.workflow_status})`;
+      } else {
+        pendingApprovalId = null;
+        appCard.classList.add("hidden");
+      }
+    }
+
+    async function decideApproval(decision) {
+      if (!pendingApprovalId || !authToken) return;
+      const res = await fetch(`/api/approvals/${pendingApprovalId}/decide`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${authToken}`
+        },
+        body: JSON.stringify({ decision })
+      });
+      const data = await res.json();
+      document.getElementById("approvalText").textContent = res.ok
+        ? `Approval ${pendingApprovalId}: ${data.status} (workflow: ${data.workflow_status || data.status})`
+        : (data.error || "Approval decision failed");
     }
 
     document.getElementById("questionInput").addEventListener("keydown", (e) => {
