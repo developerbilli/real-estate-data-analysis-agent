@@ -119,6 +119,8 @@ class RealEstateWorkflowGraph:
             metrics_map = {m["metric_name"]: m for m in state.metrics if "metric_name" in m}
             insights = self.insight_agent.generate_insights(metrics=metrics_map, risks=state.risks, use_llm=False)
             state.insights = [i.model_dump() for i in insights]
+            recs = self.rec_engine.generate_recommendations(insights)
+            state.recommendations = recs
             state.completed_steps.append("insight_generation")
             self.tracer.record("insight_generation", "ok", t0)
             self.checkpointer.save(state)
