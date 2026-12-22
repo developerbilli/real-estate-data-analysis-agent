@@ -1,6 +1,8 @@
 """Central ApprovalManager with strict action/dataset/expiry binding and audit logging."""
 
+import json
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
@@ -35,14 +37,37 @@ class AuditLogEntry(BaseModel):
 class ApprovalManager:
     """Manages approval requests, strict backend permission enforcement, and audit logs."""
 
-    def __init__(self) -> None:
+    def __init__(self, storage_path: Optional[Path] = None) -> None:
+        self._storage_path = storage_path
         self._requests: Dict[str, ApprovalRequest] = {}
         self._audit_log: List[AuditLogEntry] = []
+        self._load()
+
+    def _load(self) -> None:
+        if not self._storage_path or not self._storage_path.exists():
+            return
+        raw = json.loads(self._storage_path.read_text(encoding="utf-8"))
+        self._requests = {k: ApprovalRequest.model_validate(v) for k, v in raw.get("requests", {}).items()}
+        self._audit_log = [AuditLogEntry.model_validate(e) for e in raw.get("audit_log", [])]
+
+    def _save(self) -> None:
+        if not self._storage_path:
+            return
+        self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "requests": {k: v.model_dump() for k, v in self._requests.items()},
+            "audit_log": [e.model_dump() for e in self._audit_log],
+        }
+        self._storage_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def get_request(self, approval_id: str) -> Optional[ApprovalRequest]:
+        return self._requests.get(approval_id)
 
     def create_request(self, req: ApprovalRequest) -> ApprovalRequest:
         if req.approval_id in self._requests:
             raise ValueError(f"Duplicate approval_id '{req.approval_id}' is not allowed.")
         self._requests[req.approval_id] = req
+        self._save()
         return req
 
     def decide(
@@ -70,6 +95,7 @@ class ApprovalManager:
                 timestamp=datetime.now(timezone.utc).isoformat(),
             )
         )
+        self._save()
         return req
 
     def enforce(

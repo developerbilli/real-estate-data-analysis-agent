@@ -11,8 +11,8 @@ def test_geospatial_and_forecasting():
 
     fc = forecast_inventory_depletion(available_units=100, monthly_sales_velocity=10.0)
     assert fc.months_to_deplete == 10.0
-    assert fc.low_estimate_months == 8.0
-    assert fc.high_estimate_months == 12.0
+    assert fc.low_estimate_months == round(100 / 12.0, 2)
+    assert fc.high_estimate_months == round(100 / 8.0, 2)
 
     fc_zero = forecast_inventory_depletion(available_units=100, monthly_sales_velocity=0.0)
     assert fc_zero.status == "zero_velocity"

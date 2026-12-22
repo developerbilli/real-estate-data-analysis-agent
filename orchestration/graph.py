@@ -122,7 +122,7 @@ class RealEstateWorkflowGraph:
             raise KeyError(f"No checkpoint found for task_id '{task_id}'.")
 
         if state.pending_approval_id:
-            req = self.approval_manager._requests.get(state.pending_approval_id)
+            req = self.approval_manager.get_request(state.pending_approval_id)
             if req:
                 state.approval_status = req.status
 

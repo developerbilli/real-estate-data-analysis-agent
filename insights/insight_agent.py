@@ -12,9 +12,9 @@ from .llm_guard import LLMOutputRejectedError, parse_and_validate_llm_insight, s
 class InsightAgent:
     """Synthesizes validated analytical outputs using Ollama (Qwen2.5/Llama) or deterministic rules."""
 
-    def __init__(self, model: Optional[str] = None, ollama_url: str = "http://127.0.0.1:11434/api/generate") -> None:
+    def __init__(self, model: Optional[str] = None, ollama_url: Optional[str] = None) -> None:
         self.model = model or os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
-        self.ollama_url = ollama_url
+        self.ollama_url = ollama_url or os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
 
     def _call_ollama(self, prompt: str) -> Optional[str]:
         payload = json.dumps({"model": self.model, "prompt": prompt, "stream": False}).encode("utf-8")
