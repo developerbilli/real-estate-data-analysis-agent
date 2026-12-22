@@ -242,7 +242,14 @@ def analyze():
     except (RuntimeError, ConcurrencyLimitError) as exc:
         return jsonify({"error": str(exc)}), 429
 
-    task_hash = hashlib.sha256(f"{user_id}:{dataset_id}:{question}".encode("utf-8")).hexdigest()[:16]
+    req_key = (
+        request.headers.get("Idempotency-Key")
+        or payload.get("idempotency_key")
+        or uuid.uuid4().hex[:16]
+    )
+    task_hash = hashlib.sha256(
+        f"{user_id}:{dataset_id}:v{dataset_version}:{req_key}:{question}".encode("utf-8")
+    ).hexdigest()[:16]
     try:
         wf_state = workflow_graph.run(
             AgentState(task_id=f"web_{task_hash}", dataset_ids=[dataset_id], user_query=question),
