@@ -45,3 +45,4 @@ docker compose up --build
 - Default datasets in `data/` are synthetic for development/testing; upload your own `.csv` in the UI for live data.
 - `app.py` uses `X-User-Id` header-based identity for local/dev dataset isolation; production deployments should front it with SSO/JWT authentication.
 - Live Ollama model inference is not executed in CI; CI verifies the deterministic fallback and `llm_guard.py` validation.
+
