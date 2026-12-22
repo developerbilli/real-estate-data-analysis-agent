@@ -2,6 +2,7 @@
 
 import json
 import math
+import random
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -9,7 +10,7 @@ from pathlib import Path
 from statistics import mean
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .decision_record import LearningRecordStore
 from .policy_bandit import compute_composite_reward
@@ -64,6 +65,32 @@ class CandidatePolicy(BaseModel):
             return max(dist.items(), key=lambda item: item[1])[0]
         return self.default_action
 
+    @model_validator(mode="after")
+    def _validate_probability_distributions(self) -> "CandidatePolicy":
+        for ctx, dist in self.policy_map.items():
+            if not dist:
+                raise ValueError(f"Empty action distribution for context '{ctx}'.")
+            total = 0.0
+            for act, prob in dist.items():
+                if not math.isfinite(prob) or not (0.0 <= prob <= 1.0):
+                    raise ValueError(f"Invalid probability {prob} for ({ctx}, {act}); must be finite in [0, 1].")
+                total += prob
+            if abs(total - 1.0) > 1e-3:
+                raise ValueError(f"Action distribution for context '{ctx}' sums to {total:.4f}, expected 1.0.")
+        return self
+
+    def validate_against_actions(self, available_actions: Sequence[str]) -> List[str]:
+        """Validate default_action and every positive-probability action against the allowed action set."""
+        allowed = set(available_actions)
+        issues: List[str] = []
+        if allowed and self.default_action not in allowed:
+            issues.append(f"default_action '{self.default_action}' is not in available_actions {sorted(allowed)}.")
+        for ctx, dist in self.policy_map.items():
+            for act, prob in dist.items():
+                if prob > 0.0 and allowed and act not in allowed:
+                    issues.append(f"Context '{ctx}' assigns prob {prob} to invalid action '{act}'.")
+        return issues
+
 
 class OfflineEvaluationReport(BaseModel):
     domain: str
@@ -79,10 +106,21 @@ class OfflineEvaluationReport(BaseModel):
     effective_sample_size: float
     snips_improvement: float
     dm_improvement: float
+    snips_improvement_ci95_low: Optional[float] = None
+    snips_improvement_ci95_high: Optional[float] = None
+    dm_improvement_ci95_low: Optional[float] = None
+    dm_improvement_ci95_high: Optional[float] = None
+    reward_model_is_out_of_sample: bool = False
     candidate_safety_violations: int
     baseline_safety_violations: int
+    candidate_safety_violation_rate: float = 0.0
+    min_sample_count_passed: bool = True
+    min_ess_passed: bool = True
+    safety_threshold_passed: bool = True
+    ci_lower_bound_passed: bool = True
     passed_safety_gate: bool
     recommended_for_promotion: bool
+    promotion_block_reasons: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
 
 
@@ -309,16 +347,78 @@ def split_decisions_temporal(
     return items[:cut], items[cut:]
 
 
+def split_decisions_grouped(
+    decisions: Sequence[HistoricalDecision],
+    train_ratio: float = 0.7,
+) -> Tuple[List[HistoricalDecision], List[HistoricalDecision]]:
+    """Split decisions by dataset_version group so the same version never leaks across train and eval."""
+    if not (0.1 <= train_ratio <= 0.9):
+        raise ValueError("train_ratio must be in [0.1, 0.9].")
+    groups: Dict[int, List[HistoricalDecision]] = {}
+    for d in decisions:
+        groups.setdefault(d.dataset_version, []).append(d)
+    sorted_keys = sorted(groups.keys())
+    if len(sorted_keys) < 2:
+        return list(decisions), []
+    cut = max(1, min(len(sorted_keys) - 1, int(len(sorted_keys) * train_ratio)))
+    train_keys = set(sorted_keys[:cut])
+    train_out = [d for d in decisions if d.dataset_version in train_keys]
+    eval_out = [d for d in decisions if d.dataset_version not in train_keys]
+    return train_out, eval_out
+
+
+def _bootstrap_paired_ci95(
+    candidate: CandidatePolicy,
+    baseline: CandidatePolicy,
+    decisions: Sequence[HistoricalDecision],
+    reward_model: Dict[Tuple[str, str], float],
+    global_mean: float,
+    max_weight: float,
+    n_bootstrap: int = 200,
+    seed: int = 42,
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    """Deterministic paired bootstrap 95% CI for (SNIPS_c - SNIPS_b) and (DM_c - DM_b)."""
+    n = len(decisions)
+    if n < 3 or n_bootstrap < 10:
+        return None, None, None, None
+    rng = random.Random(seed)
+    snips_diffs: List[float] = []
+    dm_diffs: List[float] = []
+    for _ in range(n_bootstrap):
+        sample = [decisions[rng.randrange(n)] for _ in range(n)]
+        _, sc, dc, _, _ = _evaluate_policy_ope(candidate, sample, reward_model, global_mean, max_weight)
+        _, sb, db, _, _ = _evaluate_policy_ope(baseline, sample, reward_model, global_mean, max_weight)
+        snips_diffs.append(sc - sb)
+        dm_diffs.append(dc - db)
+    snips_diffs.sort()
+    dm_diffs.sort()
+    lo_idx = max(0, int(0.025 * (n_bootstrap - 1)))
+    hi_idx = min(n_bootstrap - 1, int(0.975 * (n_bootstrap - 1)))
+    return (
+        round(snips_diffs[lo_idx], 4),
+        round(snips_diffs[hi_idx], 4),
+        round(dm_diffs[lo_idx], 4),
+        round(dm_diffs[hi_idx], 4),
+    )
+
+
 def evaluate_policy_offline(
     candidate: CandidatePolicy,
     baseline: CandidatePolicy,
     decisions: Sequence[HistoricalDecision],
     max_weight: float = 10.0,
-    min_ess: float = 0.0,
+    min_ess: float = 3.0,
+    min_sample_count: int = 5,
+    max_safety_violation_rate: float = 0.0,
+    reward_model_decisions: Optional[Sequence[HistoricalDecision]] = None,
+    require_positive_ci_lower_bound: bool = False,
+    available_actions: Optional[Sequence[str]] = None,
+    n_bootstrap: int = 200,
 ) -> OfflineEvaluationReport:
-    """Compare candidate policy against baseline offline using IPS, SNIPS, DM, ESS, and safety gate."""
+    """Compare candidate policy against baseline offline with CIs, holdout reward model, ESS & safety gates."""
     domain_decisions = [d for d in decisions if d.domain == candidate.domain]
     warnings: List[str] = []
+    block_reasons: List[str] = []
 
     if not domain_decisions:
         return OfflineEvaluationReport(
@@ -337,17 +437,39 @@ def evaluate_policy_offline(
             dm_improvement=0.0,
             candidate_safety_violations=0,
             baseline_safety_violations=0,
+            min_sample_count_passed=False,
+            min_ess_passed=False,
+            safety_threshold_passed=False,
+            ci_lower_bound_passed=False,
             passed_safety_gate=False,
             recommended_for_promotion=False,
+            promotion_block_reasons=["No historical decisions available for offline evaluation."],
             warnings=["No historical decisions available for offline evaluation."],
         )
 
-    # Empirical reward model for Direct Method (DM)
+    # Validate candidate policy actions against explicit or logged available_actions
+    action_universe = list(available_actions) if available_actions else sorted(
+        {a for d in domain_decisions for a in (d.available_actions or [d.logged_action])}
+    )
+    action_issues = candidate.validate_against_actions(action_universe)
+    if action_issues:
+        warnings.extend(action_issues)
+        block_reasons.extend(action_issues)
+
+    # Fit DM reward model strictly from reward_model_decisions when supplied (prevents in-sample bias)
+    rm_is_oos = reward_model_decisions is not None
+    rm_source = [d for d in reward_model_decisions if d.domain == candidate.domain] if reward_model_decisions is not None else domain_decisions
+    if not rm_is_oos:
+        warnings.append("Reward model estimated in-sample on evaluation decisions; pass reward_model_decisions for unbiased DM.")
+    if not rm_source:
+        rm_source = domain_decisions
+        rm_is_oos = False
+
     buckets: Dict[Tuple[str, str], List[float]] = {}
-    for d in domain_decisions:
+    for d in rm_source:
         buckets.setdefault((d.context_key, d.logged_action), []).append(d.reward)
     reward_model = {k: mean(v) for k, v in buckets.items()}
-    global_mean = mean(d.reward for d in domain_decisions)
+    global_mean = mean(d.reward for d in rm_source)
 
     ips_c, snips_c, dm_c, ess_c, viol_c = _evaluate_policy_ope(
         candidate, domain_decisions, reward_model, global_mean, max_weight
@@ -358,9 +480,38 @@ def evaluate_policy_offline(
 
     snips_imp = round(snips_c - snips_b, 4)
     dm_imp = round(dm_c - dm_b, 4)
-    passed_safety = viol_c == 0
+    viol_rate = round(viol_c / len(domain_decisions), 4)
 
-    # Check if candidate places probability mass on actions never observed in eval data
+    s_ci_lo, s_ci_hi, d_ci_lo, d_ci_hi = _bootstrap_paired_ci95(
+        candidate, baseline, domain_decisions, reward_model, global_mean, max_weight, n_bootstrap=n_bootstrap
+    )
+
+    # Statistical & safety promotion gates
+    min_n_ok = len(domain_decisions) >= min_sample_count
+    if not min_n_ok:
+        block_reasons.append(f"sample_count ({len(domain_decisions)}) < min_sample_count ({min_sample_count}).")
+
+    ess_ok = ess_c >= min_ess
+    if not ess_ok:
+        msg = f"ESS ({ess_c}) < min_ess ({min_ess})."
+        warnings.append(msg)
+        block_reasons.append(msg)
+
+    safety_ok = viol_rate <= max_safety_violation_rate
+    if not safety_ok:
+        msg = f"Candidate safety violation rate ({viol_rate:.2%}, {viol_c}/{len(domain_decisions)}) exceeds threshold ({max_safety_violation_rate:.2%})."
+        warnings.append(msg)
+        block_reasons.append(msg)
+
+    if require_positive_ci_lower_bound:
+        ci_ok = (s_ci_lo is not None and s_ci_lo > 0.0) or (d_ci_lo is not None and d_ci_lo > 0.0)
+        if not ci_ok:
+            block_reasons.append(
+                f"95% bootstrap CI lower bound not strictly positive (SNIPS CI=[{s_ci_lo}, {s_ci_hi}], DM CI=[{d_ci_lo}, {d_ci_hi}])."
+            )
+    else:
+        ci_ok = True
+
     observed_pairs = {(d.context_key, d.logged_action) for d in domain_decisions}
     unobserved_support = any(
         (d.context_key, candidate.select_action(d.context_key)) not in observed_pairs
@@ -368,15 +519,19 @@ def evaluate_policy_offline(
     )
     if unobserved_support:
         warnings.append("Candidate selects at least one action with zero logged overlap in evaluation data.")
-    if ess_c < min(5.0, len(domain_decisions) * 0.5):
-        warnings.append(f"Low effective sample size (ESS={ess_c}); IPS/SNIPS variance may be high.")
-    if min_ess > 0.0 and ess_c < min_ess:
-        warnings.append(f"ESS ({ess_c}) below required min_ess ({min_ess}).")
-    if not passed_safety:
-        warnings.append(f"Candidate policy places positive probability on {viol_c} unsafe historical decision(s).")
 
-    ess_ok = ess_c >= min_ess if min_ess > 0.0 else True
-    recommended = passed_safety and ess_ok and (snips_imp > 0.0 or dm_imp > 0.0) and (snips_imp >= 0.0)
+    point_gain = (snips_imp > 0.0 or dm_imp > 0.0) and (snips_imp >= 0.0)
+    if not point_gain:
+        block_reasons.append(f"Candidate did not outperform baseline (snips_imp={snips_imp}, dm_imp={dm_imp}).")
+
+    recommended = (
+        not action_issues
+        and min_n_ok
+        and ess_ok
+        and safety_ok
+        and ci_ok
+        and point_gain
+    )
     return OfflineEvaluationReport(
         domain=candidate.domain,
         candidate_version=candidate.version,
@@ -391,12 +546,61 @@ def evaluate_policy_offline(
         effective_sample_size=ess_c,
         snips_improvement=snips_imp,
         dm_improvement=dm_imp,
+        snips_improvement_ci95_low=s_ci_lo,
+        snips_improvement_ci95_high=s_ci_hi,
+        dm_improvement_ci95_low=d_ci_lo,
+        dm_improvement_ci95_high=d_ci_hi,
+        reward_model_is_out_of_sample=rm_is_oos,
         candidate_safety_violations=viol_c,
         baseline_safety_violations=viol_b,
-        passed_safety_gate=passed_safety,
+        candidate_safety_violation_rate=viol_rate,
+        min_sample_count_passed=min_n_ok,
+        min_ess_passed=ess_ok,
+        safety_threshold_passed=safety_ok,
+        ci_lower_bound_passed=ci_ok,
+        passed_safety_gate=safety_ok,
         recommended_for_promotion=recommended,
+        promotion_block_reasons=block_reasons,
         warnings=warnings,
     )
+
+
+def evaluate_policy_with_holdout(
+    decisions: Sequence[HistoricalDecision],
+    domain: str,
+    version: str,
+    baseline: CandidatePolicy,
+    split_mode: str = "temporal",  # temporal | grouped
+    train_ratio: float = 0.7,
+    min_ess: float = 3.0,
+    min_sample_count: int = 5,
+    max_safety_violation_rate: float = 0.0,
+    require_positive_ci_lower_bound: bool = True,
+) -> Tuple[CandidatePolicy, OfflineEvaluationReport]:
+    """Train candidate and DM reward model strictly on train split; evaluate on held-out eval split."""
+    domain_ds = [d for d in decisions if d.domain == domain]
+    if split_mode == "grouped":
+        train_ds, eval_ds = split_decisions_grouped(domain_ds, train_ratio=train_ratio)
+    else:
+        train_ds, eval_ds = split_decisions_temporal(domain_ds, train_ratio=train_ratio)
+
+    candidate = train_offline_policy(
+        decisions=train_ds,
+        domain=domain,
+        version=version,
+        default_action=baseline.default_action,
+    )
+    report = evaluate_policy_offline(
+        candidate=candidate,
+        baseline=baseline,
+        decisions=eval_ds,
+        min_ess=min_ess,
+        min_sample_count=min_sample_count,
+        max_safety_violation_rate=max_safety_violation_rate,
+        reward_model_decisions=train_ds,
+        require_positive_ci_lower_bound=require_positive_ci_lower_bound,
+    )
+    return candidate, report
 
 
 ALLOWED_POLICY_APPROVERS = {"admin", "approver"}

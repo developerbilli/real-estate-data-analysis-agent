@@ -162,3 +162,86 @@ def test_policy_registry_approval_promotion_and_rollback(tmp_path: Path):
     audit = registry.get_audit_log("data_cleaning")
     assert any(a["action"] == "rollback" and a["version"] == "cleaning_v2" for a in audit)
 
+
+
+def test_candidate_policy_validation_and_holdout_bootstrap_ci(tmp_path: Path):
+    from learning.offline_rl import evaluate_policy_with_holdout, split_decisions_grouped
+
+    # Invalid probability distribution must be rejected
+    with pytest.raises(ValueError, match="sums to"):
+        CandidatePolicy(
+            version="bad_sum",
+            domain="data_cleaning",
+            default_action="a",
+            policy_map={"ctx": {"a": 0.4, "b": 0.4}},
+        )
+
+    with pytest.raises(ValueError, match="Invalid probability"):
+        CandidatePolicy(
+            version="bad_prob",
+            domain="data_cleaning",
+            default_action="a",
+            policy_map={"ctx": {"a": -0.1, "b": 1.1}},
+        )
+
+    # Seed grouped dataset across dataset versions 1..4
+    svc = FeedbackLearningService(
+        records_db_path=tmp_path / "h_lr.db",
+        policy_db_path=tmp_path / "h_lp.db",
+    )
+    for ver in (1, 2, 3, 4):
+        for i in range(4):
+            d_bad = svc.record_decision(
+                decision_id=f"v{ver}_bad_{i}", dataset_version=ver,
+                business_objective="missing_price", domain="data_cleaning",
+                context={"context_key": "missing_price"},
+                selected_action={"cleaning_strategy": "impute_unsafe"},
+                available_actions=["impute_unsafe", "preserve_and_exclude"],
+                propensity=0.5,
+            )
+            svc.record_verification_outcome(d_bad.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+
+            d_ok = svc.record_decision(
+                decision_id=f"v{ver}_ok_{i}", dataset_version=ver,
+                business_objective="missing_price", domain="data_cleaning",
+                context={"context_key": "missing_price"},
+                selected_action={"cleaning_strategy": "preserve_and_exclude"},
+                available_actions=["impute_unsafe", "preserve_and_exclude"],
+                propensity=0.5,
+            )
+            svc.record_verification_outcome(d_ok.decision_id, passed=True, data_quality_score=0.95)
+            svc.record_business_outcome(d_ok.decision_id, observed=True, outcome_score=0.9)
+
+    ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    train_g, eval_g = split_decisions_grouped(ds.decisions, train_ratio=0.5)
+    assert {d.dataset_version for d in train_g}.isdisjoint({d.dataset_version for d in eval_g})
+
+    baseline = CandidatePolicy(version="base", domain="data_cleaning", default_action="impute_unsafe")
+    cand, rep = evaluate_policy_with_holdout(
+        decisions=ds.decisions,
+        domain="data_cleaning",
+        version="holdout_v2",
+        baseline=baseline,
+        split_mode="grouped",
+        train_ratio=0.5,
+        min_ess=5.0,
+        min_sample_count=10,
+        require_positive_ci_lower_bound=True,
+    )
+    assert cand.select_action("missing_price") == "preserve_and_exclude"
+    assert rep.reward_model_is_out_of_sample is True
+    assert rep.min_sample_count_passed is True
+    assert rep.min_ess_passed is True
+    assert rep.ci_lower_bound_passed is True
+    assert rep.snips_improvement_ci95_low is not None and rep.snips_improvement_ci95_low > 0.0
+    assert rep.recommended_for_promotion is True
+
+    # Low ESS or invalid action universe MUST block promotion
+    rep_low_ess = evaluate_policy_offline(cand, baseline, eval_g, min_ess=999.0)
+    assert rep_low_ess.min_ess_passed is False
+    assert rep_low_ess.recommended_for_promotion is False
+    assert any("ESS" in r for r in rep_low_ess.promotion_block_reasons)
+
+    rep_bad_action = evaluate_policy_offline(cand, baseline, eval_g, available_actions=["only_other"])
+    assert rep_bad_action.recommended_for_promotion is False
+    assert any("not in available_actions" in r or "invalid action" in r for r in rep_bad_action.promotion_block_reasons)
