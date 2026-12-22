@@ -66,3 +66,10 @@ def test_empty_file_rejected_with_clear_error(tmp_path: Path):
     with pytest.raises(DatasetLoadError, match="empty"):
         DatasetLoader().load(empty_csv)
 
+
+def test_legacy_xls_rejected_cleanly(tmp_path: Path):
+    xls_file = tmp_path / "legacy.xls"
+    xls_file.write_bytes(b"legacy")
+    with pytest.raises(DatasetLoadError, match="Unsupported file extension"):
+        DatasetLoader().load(xls_file)
+

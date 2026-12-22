@@ -5,8 +5,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
+ALLOWED_EXTENSIONS = {".csv", ".xlsx"}
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024  # 50 MB
+MAX_EXCEL_ROWS = 200_000
+MAX_EXCEL_COLS = 100
 
 
 class DatasetLoadError(Exception):
@@ -72,8 +74,8 @@ class DatasetLoader:
 
     def load_excel(self, file_path: Path, sheet_name: Optional[str] = None) -> StandardizedDataset:
         fmt = self._validate_file(file_path)
-        if fmt not in ("xlsx", "xls"):
-            raise DatasetLoadError(f"Expected Excel file, got '{fmt}'")
+        if fmt != "xlsx":
+            raise DatasetLoadError(f"Expected .xlsx file, got '{fmt}'")
         try:
             import openpyxl
         except ImportError as exc:
@@ -84,11 +86,29 @@ class DatasetLoader:
         if target_sheet not in wb.sheetnames:
             raise DatasetLoadError(f"Sheet '{target_sheet}' not found. Available: {wb.sheetnames}")
         ws = wb[target_sheet]
-        iter_rows = list(ws.iter_rows(values_only=True))
-        if not iter_rows or len(iter_rows) < 2:
-            raise DatasetLoadError(f"Excel sheet '{target_sheet}' is empty or missing data rows.")
-        columns = [str(c).strip() for c in iter_rows[0]]
-        rows = [dict(zip(columns, r)) for r in iter_rows[1:]]
+
+        row_iter = ws.iter_rows(values_only=True)
+        try:
+            header_row = next(row_iter)
+        except StopIteration:
+            raise DatasetLoadError(f"Excel sheet '{target_sheet}' is empty.")
+
+        columns = [str(c).strip() if c is not None else "" for c in header_row]
+        if len(columns) > MAX_EXCEL_COLS:
+            raise DatasetLoadError(f"Excel sheet exceeds {MAX_EXCEL_COLS} columns limit.")
+        if any(not c for c in columns):
+            raise DatasetLoadError("Excel sheet contains blank header column(s).")
+        if len(set(columns)) != len(columns):
+            raise DatasetLoadError("Excel sheet contains duplicate header column(s).")
+
+        rows: List[Dict[str, Any]] = []
+        for idx, r in enumerate(row_iter, start=1):
+            if idx > MAX_EXCEL_ROWS:
+                raise DatasetLoadError(f"Excel sheet exceeds {MAX_EXCEL_ROWS} rows limit.")
+            rows.append(dict(zip(columns, r)))
+
+        if not rows:
+            raise DatasetLoadError(f"Excel sheet '{target_sheet}' has no data rows.")
         return StandardizedDataset(
             columns=columns,
             rows=rows,
