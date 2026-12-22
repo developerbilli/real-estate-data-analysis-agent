@@ -248,3 +248,99 @@ def test_phase17_18_split_ess_sod_and_version_scoped_drift(tmp_path: Path):
     drift_v2 = ctrl.monitor_policy_drift("data_cleaning", window_size=10, min_window_samples=3)
     assert drift_v2.sample_count == 0
     assert drift_v2.drift_detected is False
+
+
+def test_selected_cleaning_strategy_actually_executes_in_workflow(tmp_path: Path):
+    from learning.offline_rl import CandidatePolicy, build_historical_decision_dataset, evaluate_policy_offline
+
+    csv_file = tmp_path / "units_missing_price.csv"
+    csv_file.write_text(
+        "unit_id,project_id,availability_status,price,area_sqft,locality,property_type\n"
+        "U1,P1,Available,4000000,1000,Bopal,Residential\n"
+        "U2,P1,Sold,5000000,1000,Bopal,Residential\n"
+        "U3,P1,Available,6000000,1000,Bopal,Residential\n"
+        "U4,P1,Available,,1000,Bopal,Residential\n",
+        encoding="utf-8",
+    )
+
+    # 1. Direct cleaning pipeline comparison across all 3 strategies
+    raw_rows = [
+        {"unit_id": "U1", "availability_status": "Available", "price": 4_000_000, "area_sqft": 1000, "locality": "Bopal", "property_type": "Residential"},
+        {"unit_id": "U2", "availability_status": "Sold", "price": 5_000_000, "area_sqft": 1000, "locality": "Bopal", "property_type": "Residential"},
+        {"unit_id": "U3", "availability_status": "Available", "price": 6_000_000, "area_sqft": 1000, "locality": "Bopal", "property_type": "Residential"},
+        {"unit_id": "U4", "availability_status": "Available", "price": None, "area_sqft": 1000, "locality": "Bopal", "property_type": "Residential"},
+    ]
+    r_drop = run_cleaning_pipeline(raw_rows, strategy="drop_incomplete")
+    assert r_drop.strategy_executed == "drop_incomplete"
+    assert r_drop.quality_summary["dropped_incomplete_count"] == 1
+    assert len(r_drop.cleaned_rows) == 3
+
+    r_imp = run_cleaning_pipeline(raw_rows, strategy="impute_cohort")
+    assert r_imp.strategy_executed == "impute_cohort"
+    assert r_imp.quality_summary["imputed_count"] == 1
+    assert r_imp.cleaned_rows[3]["price"] == 5_000_000.0
+    assert r_imp.cleaned_rows[3]["price_imputed"] is True
+
+    r_keep = run_cleaning_pipeline(raw_rows, strategy="contract_validation_and_quarantine")
+    assert r_keep.cleaned_rows[3]["price"] is None
+
+    # 2. Active policy in workflow genuinely changes executed cleaning & logged action
+    svc = FeedbackLearningService(records_db_path=tmp_path / "lr.db", policy_db_path=tmp_path / "lp.db")
+    reg = PolicyRegistry(db_path=tmp_path / "reg.db")
+    for i in range(3):
+        d = svc.record_decision(
+            decision_id=f"seed_imp_{i}", dataset_version=1, business_objective="clean_obj",
+            domain="data_cleaning", context={"context_key": "clean_obj"},
+            selected_action={"cleaning_strategy": "impute_cohort"},
+            available_actions=["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"],
+            propensity=1.0,
+        )
+        svc.record_verification_outcome(d.decision_id, passed=True, data_quality_score=0.95)
+    ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    cand = CandidatePolicy(version="imp_v1", domain="data_cleaning", default_action="impute_cohort")
+    ev = evaluate_policy_offline(cand, CandidatePolicy(version="b0", domain="data_cleaning", default_action="other"), ds.decisions)
+    ev.recommended_for_promotion = True
+    reg.register_candidate(cand, ev, actor="trainer")
+    reg.approve_policy("data_cleaning", "imp_v1", approved_by="approver", approver_role="admin")
+    reg.activate_policy("data_cleaning", "imp_v1", actor="approver")
+
+    ctrl_active = AdaptivePolicyController(feedback_service=svc, policy_registry=reg, mode="active")
+    graph_active = RealEstateWorkflowGraph(
+        checkpointer=DurableCheckpointer(tmp_path / "cp_act"),
+        approval_manager=ApprovalManager(storage_path=tmp_path / "app_act.db"),
+        feedback_service=svc,
+        adaptive_controller=ctrl_active,
+    )
+    st_imp = graph_active.run(
+        AgentState(task_id="task_imp", dataset_ids=["ds_m"], user_query="Analyze"),
+        dataset_path=csv_file,
+        requested_by="alice",
+        business_objective="clean_obj",
+    )
+    assert st_imp.policy_metadata["executed_action"] == "impute_cohort"
+    assert st_imp.quality_report["cleaning_strategy"] == "impute_cohort"
+    assert st_imp.quality_report["cleaning_summary"]["imputed_count"] == 1
+    assert st_imp.quality_report["valid_count"] == 4
+    rec = svc.store.get("dec_task_imp")
+    assert rec.selected_action["cleaning_strategy"] == "impute_cohort"
+
+    # Shadow mode executes safe baseline (quarantines missing price -> 3 valid rows) while recording shadow recommendation
+    ctrl_shadow = AdaptivePolicyController(feedback_service=svc, policy_registry=reg, mode="shadow")
+    graph_shadow = RealEstateWorkflowGraph(
+        checkpointer=DurableCheckpointer(tmp_path / "cp_sh"),
+        approval_manager=ApprovalManager(storage_path=tmp_path / "app_sh.db"),
+        feedback_service=svc,
+        adaptive_controller=ctrl_shadow,
+    )
+    st_sh = graph_shadow.run(
+        AgentState(task_id="task_sh", dataset_ids=["ds_m"], user_query="Analyze"),
+        dataset_path=csv_file,
+        requested_by="alice",
+        business_objective="clean_obj",
+    )
+    assert st_sh.policy_metadata["executed_action"] == "contract_validation_and_quarantine"
+    assert st_sh.policy_metadata["shadow_recommendation"]["selected_action"] == "impute_cohort"
+    assert st_sh.quality_report["cleaning_strategy"] == "contract_validation_and_quarantine"
+    assert st_sh.quality_report["valid_count"] == 3
+    rec_sh = svc.store.get("dec_task_sh")
+    assert rec_sh.selected_action["cleaning_strategy"] == "contract_validation_and_quarantine"

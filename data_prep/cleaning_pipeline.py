@@ -33,9 +33,17 @@ PROPERTY_TYPE_MAP = {
 _AMBIGUOUS_SLASH_DATE = re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4}$")
 _NON_INR_CURRENCY = re.compile(r"(\$|€|£|\bUSD\b|\bEUR\b|\bGBP\b)", re.IGNORECASE)
 
+SAFE_CLEANING_STRATEGIES = (
+    "contract_validation_and_quarantine",
+    "drop_incomplete",
+    "impute_cohort",
+)
+MIN_COHORT_SIZE_FOR_IMPUTATION = 3
+
 
 class CleaningResult(BaseModel):
     raw_count: int
+    strategy_executed: str = "contract_validation_and_quarantine"
     cleaned_rows: List[Dict[str, Any]] = Field(default_factory=list)
     quarantined_rows: List[Dict[str, Any]] = Field(default_factory=list)
     transformation_log: List[Dict[str, Any]] = Field(default_factory=list)
@@ -76,8 +84,15 @@ def _detect_price_outliers(rows: List[Dict[str, Any]]) -> List[Tuple[str, float]
     return [(uid, v) for uid, v in pairs if v < low or v > high]
 
 
-def run_cleaning_pipeline(raw_rows: List[Dict[str, Any]]) -> CleaningResult:
-    """Execute Level 1 (safe auto), Level 2 (suggested), and Level 3 (quarantine) without mutating raw_rows."""
+def run_cleaning_pipeline(
+    raw_rows: List[Dict[str, Any]],
+    strategy: str = "contract_validation_and_quarantine",
+) -> CleaningResult:
+    """Execute Level 1 (safe auto), strategy-specific Level 2 action, and Level 3 (quarantine) without mutating raw_rows."""
+    if strategy not in SAFE_CLEANING_STRATEGIES:
+        raise ValueError(
+            f"Unsupported cleaning strategy '{strategy}'. Allowed: {list(SAFE_CLEANING_STRATEGIES)}."
+        )
     cleaned: List[Dict[str, Any]] = []
     quarantined: List[Dict[str, Any]] = []
     tlog: List[Dict[str, Any]] = []
@@ -203,15 +218,74 @@ def run_cleaning_pipeline(raw_rows: List[Dict[str, Any]]) -> CleaningResult:
 
         cleaned.append(out)
 
+    # Execute the selected Level 2 cleaning strategy deterministically
+    dropped_incomplete_count = 0
+    imputed_count = 0
+    if strategy == "drop_incomplete":
+        kept: List[Dict[str, Any]] = []
+        for row in cleaned:
+            missing_price = row.get("price") is None
+            missing_area = "area_sqft" in row and row.get("area_sqft") is None
+            if missing_price or missing_area:
+                dropped_incomplete_count += 1
+                uid = str(row.get("unit_id") or "unknown")
+                quarantined.append({
+                    "unit_id": uid,
+                    "level": 2,
+                    "reason": "Dropped by drop_incomplete strategy (missing price or area_sqft)",
+                    "row": dict(row),
+                })
+                tlog.append({"unit_id": uid, "level": 2, "field": "row", "action": "drop_incomplete"})
+            else:
+                kept.append(row)
+        cleaned = kept
+    elif strategy == "impute_cohort":
+        from statistics import median as _median
+        cohort_prices: Dict[Tuple[str, str], List[float]] = {}
+        for row in cleaned:
+            p = row.get("price")
+            if isinstance(p, (int, float)) and math.isfinite(p) and p > 0:
+                key = (
+                    str(row.get("locality") or "").strip().lower(),
+                    str(row.get("property_type") or "").strip().lower(),
+                )
+                cohort_prices.setdefault(key, []).append(float(p))
+        for row in cleaned:
+            if row.get("price") is None:
+                key = (
+                    str(row.get("locality") or "").strip().lower(),
+                    str(row.get("property_type") or "").strip().lower(),
+                )
+                cohort = cohort_prices.get(key, [])
+                if len(cohort) >= MIN_COHORT_SIZE_FOR_IMPUTATION:
+                    med_val = round(_median(cohort), 2)
+                    uid = str(row.get("unit_id") or "unknown")
+                    row["price"] = med_val
+                    row["price_imputed"] = True
+                    imputed_count += 1
+                    tlog.append({
+                        "unit_id": uid,
+                        "level": 2,
+                        "field": "price",
+                        "from": None,
+                        "to": med_val,
+                        "action": "impute_cohort",
+                        "cohort": key,
+                        "cohort_size": len(cohort),
+                    })
+
     # Level 2: Flag statistical outliers for investigation (never auto-delete)
     outliers = _detect_price_outliers(cleaned)
     for uid, val in outliers:
         _add_suggestion({"unit_id": uid, "level": 2, "issue": "price_outlier", "value": val, "suggestion": "investigate_before_exclusion"})
 
     quality_summary = {
+        "strategy_executed": strategy,
         "raw_count": len(raw_rows),
         "cleaned_count": len(cleaned),
         "quarantined_count": len(quarantined),
+        "dropped_incomplete_count": dropped_incomplete_count,
+        "imputed_count": imputed_count,
         "transformation_count": len(tlog),
         "exact_duplicates": exact_dups,
         "conflicting_duplicates": conflicting_dups,
@@ -221,6 +295,7 @@ def run_cleaning_pipeline(raw_rows: List[Dict[str, Any]]) -> CleaningResult:
 
     return CleaningResult(
         raw_count=len(raw_rows),
+        strategy_executed=strategy,
         cleaned_rows=cleaned,
         quarantined_rows=quarantined,
         transformation_log=tlog,

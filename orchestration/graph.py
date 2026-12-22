@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from benchmarks.benchmark_registry import BenchmarkRegistry
 from benchmarks.comparator import BenchmarkComparator
+from data_prep.cleaning_pipeline import SAFE_CLEANING_STRATEGIES, run_cleaning_pipeline
 from data_prep.eda_engine import build_analysis_ready_dataset
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import requires_approval
@@ -96,9 +97,43 @@ class RealEstateWorkflowGraph:
             if plan:
                 state.analysis_plan = plan.model_dump()
             if "unit_id" in rows[0] and "availability_status" in rows[0]:
+                # Step 1-3: Select cleaning strategy BEFORE cleaning and validate against safety allowlist
+                resolved_objective = business_objective or str((state.analysis_plan or {}).get("intent") or "general_analysis")
+                candidates = list(SAFE_CLEANING_STRATEGIES)
+                if self.adaptive_controller is not None:
+                    policy_meta = self.adaptive_controller.choose_strategy(
+                        domain="data_cleaning",
+                        context_key=resolved_objective,
+                        candidates=candidates,
+                        tenant_id=requested_by,
+                        baseline_action="contract_validation_and_quarantine",
+                    )
+                else:
+                    policy_meta = {
+                        "domain": "data_cleaning",
+                        "tenant_id": requested_by,
+                        "context_key": resolved_objective,
+                        "selected_action": "contract_validation_and_quarantine",
+                        "propensity": 1.0,
+                        "available_actions": candidates,
+                        "policy_version": "deterministic_baseline_v1",
+                        "source": "deterministic_baseline",
+                    }
+                chosen_strategy = policy_meta.get("selected_action")
+                if chosen_strategy not in SAFE_CLEANING_STRATEGIES:
+                    policy_meta["rejected_unsafe_action"] = chosen_strategy
+                    chosen_strategy = "contract_validation_and_quarantine"
+                    policy_meta["selected_action"] = chosen_strategy
+                policy_meta["executed_action"] = chosen_strategy
+                state.policy_metadata = policy_meta
+
+                # Step 4: Actually execute the selected cleaning strategy before contract validation
+                cleaning_res = run_cleaning_pipeline(rows, strategy=chosen_strategy)
+                pre_cleaned_rows = cleaning_res.cleaned_rows
+
                 validated_rows = []
-                quarantined = []
-                for r in rows:
+                quarantined = list(cleaning_res.quarantined_rows)
+                for r in pre_cleaned_rows:
                     try:
                         c = UnitRecordContract(**r)
                         norm = dict(r)
@@ -114,6 +149,9 @@ class RealEstateWorkflowGraph:
                     uncertain_normalizations=len(quarantined),
                 )
                 state.quality_report = {
+                    "cleaning_strategy": chosen_strategy,
+                    "dataset_checksum": cleaning_res.dataset_checksum,
+                    "cleaning_summary": cleaning_res.quality_summary,
                     "quarantined_count": len(quarantined),
                     "valid_count": len(validated_rows),
                     "gate_status": gate_decision.status,
@@ -202,12 +240,6 @@ class RealEstateWorkflowGraph:
                 recs = self.adaptive_controller.personalize_recommendations(
                     recommendations=recs,
                     business_objective=resolved_objective,
-                    tenant_id=requested_by,
-                )
-                state.policy_metadata = self.adaptive_controller.choose_strategy(
-                    domain="data_cleaning",
-                    context_key=resolved_objective,
-                    candidates=["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"],
                     tenant_id=requested_by,
                 )
             state.recommendations = recs
