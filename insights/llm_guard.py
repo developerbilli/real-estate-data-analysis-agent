@@ -2,7 +2,7 @@
 
 import json
 import re
-from typing import List, Set
+from typing import Dict, List, Optional, Set
 from pydantic import BaseModel, Field, ValidationError
 
 MAX_LLM_OUTPUT_CHARS = 4000
@@ -35,6 +35,7 @@ def parse_and_validate_llm_insight(
     raw_output: str,
     valid_metric_ids: Set[str],
     valid_risk_ids: Set[str],
+    metric_values: Optional[Dict[str, float]] = None,
 ) -> InsightOutput:
     if not raw_output or len(raw_output) > MAX_LLM_OUTPUT_CHARS:
         raise LLMOutputRejectedError("LLM output is empty or exceeds maximum length.")
@@ -55,6 +56,13 @@ def parse_and_validate_llm_insight(
     for rid in insight.risk_ids:
         if rid not in valid_risk_ids:
             raise LLMOutputRejectedError(f"Invalid evidence reference: risk_id '{rid}' does not exist.")
+
+    if metric_values is not None and insight.metric_ids:
+        ref_vals = [float(metric_values[m]) for m in insight.metric_ids if m in metric_values and metric_values[m] is not None]
+        cited_nums = [float(n.replace(",", "")) for n in re.findall(r"\b\d+(?:,\d{3})*(?:\.\d+)?\b", insight.explanation)]
+        for num in cited_nums:
+            if num > 10 and ref_vals and not any(abs(num - rv) <= max(1.0, abs(rv) * 0.01) for rv in ref_vals):
+                raise LLMOutputRejectedError(f"Unsupported numerical claim '{num}' not backed by referenced metrics {insight.metric_ids}.")
 
     return insight
 

@@ -73,17 +73,43 @@ workflow_graph = RealEstateWorkflowGraph(
     approval_manager=ApprovalManager(storage_path=BASE_DIR / "data" / "checkpoints" / "approvals.json"),
 )
 concurrency_limiter = UserConcurrencyLimiter(max_concurrent_per_user=4)
-_RATE_WINDOW: Dict[str, list] = {}
 MAX_REQUESTS_PER_MINUTE = 30
+
+
+def _ensure_security_tables() -> None:
+    with sqlite3.connect(DATASET_DB_PATH) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS rate_limits (key TEXT NOT NULL, ts REAL NOT NULL)")
+        conn.execute("CREATE TABLE IF NOT EXISTS revoked_tokens (jti TEXT PRIMARY KEY, revoked_at REAL NOT NULL)")
+        conn.commit()
+
+
+_ensure_security_tables()
 
 
 def _check_rate_limit(user_id: str) -> None:
     now = time.time()
-    recent = [t for t in _RATE_WINDOW.get(user_id, []) if now - t < 60.0]
-    if len(recent) >= MAX_REQUESTS_PER_MINUTE:
-        raise RuntimeError("Rate limit exceeded. Try again later.")
-    recent.append(now)
-    _RATE_WINDOW[user_id] = recent
+    cutoff = now - 60.0
+    with sqlite3.connect(DATASET_DB_PATH) as conn:
+        conn.execute("DELETE FROM rate_limits WHERE key = ? AND ts < ?", (user_id, cutoff))
+        count = conn.execute("SELECT COUNT(*) FROM rate_limits WHERE key = ?", (user_id,)).fetchone()[0]
+        if count >= MAX_REQUESTS_PER_MINUTE:
+            conn.commit()
+            raise RuntimeError("Rate limit exceeded. Try again later.")
+        conn.execute("INSERT INTO rate_limits (key, ts) VALUES (?, ?)", (user_id, now))
+        conn.commit()
+
+
+def _extract_jti(token: str) -> str:
+    import base64
+    parts = token.split(".")
+    if len(parts) != 3:
+        return ""
+    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        return str(payload.get("jti", ""))
+    except Exception:
+        return ""
 
 
 def _require_authenticated_user():
@@ -93,7 +119,12 @@ def _require_authenticated_user():
     token = auth_header[len("Bearer "):].strip()
     try:
         user_id, _token_role = verify_jwt_token(token)
+        jti = _extract_jti(token)
         with sqlite3.connect(DATASET_DB_PATH) as conn:
+            if jti:
+                rev = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (jti,)).fetchone()
+                if rev:
+                    raise PermissionError("Token has been revoked.")
             row = conn.execute("SELECT role FROM users WHERE user_id = ?", (user_id,)).fetchone()
         if not row:
             raise PermissionError("User account does not exist.")
@@ -174,6 +205,24 @@ def login_user():
         return jsonify({"error": "Invalid credentials."}), 401
     token = create_jwt_token(user_id=user_id, role=row[1])
     return jsonify({"access_token": token, "token_type": "Bearer"}), 200
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def logout_user():
+    try:
+        _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    token = request.headers.get("Authorization", "")[len("Bearer "):].strip()
+    jti = _extract_jti(token)
+    if jti:
+        with sqlite3.connect(DATASET_DB_PATH) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO revoked_tokens (jti, revoked_at) VALUES (?, ?)",
+                (jti, time.time()),
+            )
+            conn.commit()
+    return jsonify({"status": "logged_out"})
 
 
 @app.route("/api/upload", methods=["POST"])
