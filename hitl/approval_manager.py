@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -40,6 +41,7 @@ class ApprovalManager:
     """Manages approval requests with atomic SQLite transactions and state-transition guards."""
 
     def __init__(self, storage_path: Optional[Path] = None) -> None:
+        self._lock = threading.RLock()
         self._storage_path = storage_path
         if storage_path is not None:
             storage_path.parent.mkdir(parents=True, exist_ok=True)
@@ -87,12 +89,13 @@ class ApprovalManager:
         pass
 
     def get_request(self, approval_id: str) -> Optional[ApprovalRequest]:
-        row = self._conn.execute(
-            "SELECT approval_id, action, reason, impact, proposed_changes, dataset_id, "
-            "dataset_version, request_id, expires_at, status, requested_by "
-            "FROM approvals WHERE approval_id = ?",
-            (approval_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT approval_id, action, reason, impact, proposed_changes, dataset_id, "
+                "dataset_version, request_id, expires_at, status, requested_by "
+                "FROM approvals WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
         if not row:
             return None
         return ApprovalRequest(
@@ -111,7 +114,7 @@ class ApprovalManager:
 
     def create_request(self, req: ApprovalRequest) -> ApprovalRequest:
         try:
-            with self._conn:
+            with self._lock, self._conn:
                 self._conn.execute(
                     "INSERT INTO approvals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
@@ -158,7 +161,7 @@ class ApprovalManager:
             raise ValueError(f"Unsupported decision: {decision}")
 
         ts = datetime.now(timezone.utc).isoformat()
-        with self._conn:
+        with self._lock, self._conn:
             req = self.get_request(approval_id)
             if not req:
                 raise KeyError(f"ApprovalRequest '{approval_id}' not found.")
