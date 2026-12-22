@@ -10,7 +10,10 @@ from typing import Dict, Any
 from flask import Flask, jsonify, render_template, request
 from werkzeug.utils import secure_filename
 
+from data_prep.cleaning_pipeline import apply_approved_fixes, run_cleaning_pipeline
 from data_prep.unstructured_extractor import extract_project_from_file, write_structured_project_csv
+from ingestion.loader import DatasetLoader
+from reporting.exporter import sanitize_csv_cell
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import UnauthorizedActionError
 from hitl.auth import create_jwt_token, get_jwt_secret, hash_password, verify_jwt_token, verify_password
@@ -62,6 +65,24 @@ def _init_dataset_db() -> None:
                 user_id TEXT PRIMARY KEY,
                 password_hash TEXT NOT NULL,
                 role TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cleaning_fix_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dataset_id TEXT NOT NULL,
+                source_version INTEGER NOT NULL,
+                new_dataset_id TEXT,
+                new_version INTEGER,
+                fix_id TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                requested_by TEXT NOT NULL,
+                decided_by TEXT NOT NULL,
+                approver_role TEXT NOT NULL,
+                checksum TEXT NOT NULL DEFAULT '',
+                timestamp TEXT NOT NULL
             )
             """
         )
@@ -645,6 +666,178 @@ def check_policy_drift_and_recover(domain: str):
     except (KeyError, ValueError) as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify(result), 200
+
+
+@app.route("/api/datasets/<dataset_id>/cleaning-fixes", methods=["GET"])
+def list_dataset_cleaning_fixes(dataset_id: str):
+    try:
+        user_id, role = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    with sqlite3.connect(DATASET_DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT owner, path, filename, version, checksum FROM datasets WHERE dataset_id = ?",
+            (dataset_id,),
+        ).fetchone()
+        audit_rows = conn.execute(
+            """
+            SELECT dataset_id, source_version, new_dataset_id, new_version, fix_id, decision,
+                   requested_by, decided_by, approver_role, checksum, timestamp
+            FROM cleaning_fix_audit
+            WHERE dataset_id = ? OR new_dataset_id = ?
+            ORDER BY id ASC
+            """,
+            (dataset_id, dataset_id),
+        ).fetchall()
+    if not row:
+        return jsonify({"error": f"Dataset '{dataset_id}' not found."}), 404
+    owner, path_str, filename, version, checksum = row
+    if owner != "public" and owner != user_id and role not in ("admin", "approver"):
+        return jsonify({"error": "Forbidden: cannot inspect another user's dataset fixes."}), 403
+    ds = DatasetLoader().load(Path(path_str))
+    res = run_cleaning_pipeline(ds.rows)
+    return jsonify({
+        "dataset_id": dataset_id,
+        "filename": filename,
+        "version": version,
+        "checksum": checksum,
+        "cleaning_checksum": res.dataset_checksum,
+        "quality_summary": res.quality_summary,
+        "suggested_fixes": res.suggested_fixes,
+        "quarantined_count": len(res.quarantined_rows),
+        "audit_history": [
+            {
+                "dataset_id": a[0], "source_version": a[1], "new_dataset_id": a[2],
+                "new_version": a[3], "fix_id": a[4], "decision": a[5],
+                "requested_by": a[6], "decided_by": a[7], "approver_role": a[8],
+                "checksum": a[9], "timestamp": a[10],
+            }
+            for a in audit_rows
+        ],
+    }), 200
+
+
+@app.route("/api/datasets/<dataset_id>/cleaning-fixes/apply", methods=["POST"])
+def apply_dataset_cleaning_fixes(dataset_id: str):
+    import csv
+    from datetime import datetime, timezone
+
+    try:
+        user_id, role = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    if role not in ("admin", "approver"):
+        return jsonify({"error": "Forbidden: admin or approver role required to approve cleaning fixes."}), 403
+
+    with sqlite3.connect(DATASET_DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT owner, path, filename, version FROM datasets WHERE dataset_id = ?",
+            (dataset_id,),
+        ).fetchone()
+    if not row:
+        return jsonify({"error": f"Dataset '{dataset_id}' not found."}), 404
+    owner, path_str, filename, source_version = row
+
+    # Separation of duties: dataset owner cannot self-approve fixes on their own dataset
+    if owner == user_id:
+        return jsonify({"error": "Separation of duties violation: dataset owner cannot approve their own cleaning fixes."}), 403
+
+    payload = request.get_json(silent=True) or {}
+    approved_fix_ids = [str(fid).strip() for fid in (payload.get("approved_fix_ids") or []) if str(fid).strip()]
+    rejected_fix_ids = [str(fid).strip() for fid in (payload.get("rejected_fix_ids") or []) if str(fid).strip()]
+    fix_values = payload.get("fix_values") or {}
+    if not isinstance(fix_values, dict):
+        return jsonify({"error": "fix_values must be an object mapping fix_id to value."}), 400
+    if not approved_fix_ids and not rejected_fix_ids:
+        return jsonify({"error": "Provide at least one approved_fix_ids or rejected_fix_ids entry."}), 400
+
+    ds = DatasetLoader().load(Path(path_str))
+    initial = run_cleaning_pipeline(ds.rows)
+    updated = apply_approved_fixes(
+        initial,
+        approved_fix_ids=approved_fix_ids,
+        fix_values=fix_values,
+        approved_by=user_id,
+    )
+
+    new_dataset_id: str = dataset_id
+    new_version = int(source_version)
+    new_checksum = updated.dataset_checksum
+    ts = datetime.now(timezone.utc).isoformat()
+    audit_entries = []
+
+    if approved_fix_ids:
+        new_dataset_id = f"ds_{uuid.uuid4().hex[:10]}"
+        clean_name = secure_filename(f"cleaned_{filename}")
+        if not clean_name.lower().endswith(".csv"):
+            clean_name = f"{clean_name}.csv"
+        dest = safe_upload_path(UPLOAD_DIR, f"{new_dataset_id}_{clean_name}")
+        cols = sorted({k for r in updated.cleaned_rows for k in r.keys()}) if updated.cleaned_rows else list(ds.columns)
+        with dest.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=cols)
+            writer.writeheader()
+            for r in updated.cleaned_rows:
+                writer.writerow({k: sanitize_csv_cell(r.get(k, "")) for k in cols})
+        new_checksum = DatasetStorage.compute_checksum(dest)
+        try:
+            with sqlite3.connect(DATASET_DB_PATH) as conn:
+                prev_ver = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) FROM datasets WHERE owner = ? AND filename = ?",
+                    (owner, filename),
+                ).fetchone()[0]
+                new_version = int(prev_ver) + 1
+                conn.execute(
+                    "INSERT INTO datasets (dataset_id, owner, path, filename, version, checksum) VALUES (?, ?, ?, ?, ?, ?)",
+                    (new_dataset_id, owner, str(dest), filename, new_version, new_checksum),
+                )
+                for fid in approved_fix_ids:
+                    conn.execute(
+                        """
+                        INSERT INTO cleaning_fix_audit
+                        (dataset_id, source_version, new_dataset_id, new_version, fix_id, decision,
+                         requested_by, decided_by, approver_role, checksum, timestamp)
+                        VALUES (?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, ?)
+                        """,
+                        (dataset_id, int(source_version), new_dataset_id, new_version, fid, owner, user_id, role, new_checksum, ts),
+                    )
+                    audit_entries.append({"fix_id": fid, "decision": "approved", "decided_by": user_id, "new_version": new_version})
+                for fid in rejected_fix_ids:
+                    conn.execute(
+                        """
+                        INSERT INTO cleaning_fix_audit
+                        (dataset_id, source_version, new_dataset_id, new_version, fix_id, decision,
+                         requested_by, decided_by, approver_role, checksum, timestamp)
+                        VALUES (?, ?, NULL, NULL, ?, 'rejected', ?, ?, ?, ?, ?)
+                        """,
+                        (dataset_id, int(source_version), fid, owner, user_id, role, updated.dataset_checksum, ts),
+                    )
+                    audit_entries.append({"fix_id": fid, "decision": "rejected", "decided_by": user_id})
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+    else:
+        with sqlite3.connect(DATASET_DB_PATH) as conn:
+            for fid in rejected_fix_ids:
+                conn.execute(
+                    """
+                    INSERT INTO cleaning_fix_audit
+                    (dataset_id, source_version, new_dataset_id, new_version, fix_id, decision,
+                     requested_by, decided_by, approver_role, checksum, timestamp)
+                    VALUES (?, ?, NULL, NULL, ?, 'rejected', ?, ?, ?, ?, ?)
+                    """,
+                    (dataset_id, int(source_version), fid, owner, user_id, role, updated.dataset_checksum, ts),
+                )
+                audit_entries.append({"fix_id": fid, "decision": "rejected", "decided_by": user_id})
+
+    return jsonify({
+        "source_dataset_id": dataset_id,
+        "source_version": int(source_version),
+        "new_dataset_id": new_dataset_id if approved_fix_ids else None,
+        "new_version": new_version if approved_fix_ids else None,
+        "checksum": new_checksum,
+        "cleaning_summary": updated.quality_summary,
+        "audit_entries": audit_entries,
+    }), 200
 
 
 if __name__ == "__main__":

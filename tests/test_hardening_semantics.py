@@ -551,3 +551,76 @@ def test_unstructured_document_materializes_versioned_dataset_and_analyzes(tmp_p
     an_body = r_an.get_json()
     assert an_body["verification"]["passed"] is False
     assert any("rule-based regex requires human verification" in d for d in an_body["verification"]["discrepancies"])
+
+
+def test_cleaning_fix_review_approval_sod_versioning_and_audit_api(tmp_path: Path, monkeypatch):
+    import io
+    import sqlite3
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "DATASET_DB_PATH", tmp_path / "datasets.db")
+    monkeypatch.setattr(app_module, "UPLOAD_DIR", tmp_path / "uploads")
+    (tmp_path / "uploads").mkdir(parents=True, exist_ok=True)
+    app_module._init_dataset_db()
+    app_module._ensure_security_tables()
+
+    client = app_module.app.test_client()
+    for uid, role in (("cf_owner", "analyst"), ("cf_owner_approver", "approver"), ("cf_reviewer", "approver")):
+        client.post("/api/auth/register", json={"user_id": uid, "password": "StrongPassword123"})
+        with sqlite3.connect(tmp_path / "datasets.db") as conn:
+            conn.execute("UPDATE users SET role = ? WHERE user_id = ?", (role, uid))
+            conn.commit()
+    hdr_owner = {"Authorization": f"Bearer {client.post('/api/auth/login', json={'user_id': 'cf_owner', 'password': 'StrongPassword123'}).get_json()['access_token']}"}
+    hdr_owner_app = {"Authorization": f"Bearer {client.post('/api/auth/login', json={'user_id': 'cf_owner_approver', 'password': 'StrongPassword123'}).get_json()['access_token']}"}
+    hdr_rev = {"Authorization": f"Bearer {client.post('/api/auth/login', json={'user_id': 'cf_reviewer', 'password': 'StrongPassword123'}).get_json()['access_token']}"}
+
+    csv_bytes = b"unit_id,project_id,availability_status,price,area_sqft\nU1,P1,pending_legal,5000000,1000\n"
+    r_up = client.post("/api/upload", headers=hdr_owner, data={"file": (io.BytesIO(csv_bytes), "fixes.csv")}, content_type="multipart/form-data")
+    assert r_up.status_code == 200
+    ds_id = r_up.get_json()["dataset_id"]
+
+    # Owner can inspect suggested fixes
+    r_list = client.get(f"/api/datasets/{ds_id}/cleaning-fixes", headers=hdr_owner)
+    assert r_list.status_code == 200
+    fixes = r_list.get_json()["suggested_fixes"]
+    status_fix = next(f for f in fixes if f["issue"] == "unknown_availability_status")
+
+    # Analyst cannot approve/apply cleaning fixes
+    assert client.post(
+        f"/api/datasets/{ds_id}/cleaning-fixes/apply",
+        headers=hdr_owner,
+        json={"approved_fix_ids": [status_fix["fix_id"]], "fix_values": {status_fix["fix_id"]: "Available"}},
+    ).status_code == 403
+
+    # Approver who OWNS a dataset cannot self-approve their own dataset's fixes (separation of duties)
+    r_up2 = client.post("/api/upload", headers=hdr_owner_app, data={"file": (io.BytesIO(csv_bytes), "own.csv")}, content_type="multipart/form-data")
+    ds_id_own = r_up2.get_json()["dataset_id"]
+    own_fix = client.get(f"/api/datasets/{ds_id_own}/cleaning-fixes", headers=hdr_owner_app).get_json()["suggested_fixes"][0]
+    assert client.post(
+        f"/api/datasets/{ds_id_own}/cleaning-fixes/apply",
+        headers=hdr_owner_app,
+        json={"approved_fix_ids": [own_fix["fix_id"]], "fix_values": {own_fix["fix_id"]: "Available"}},
+    ).status_code == 403
+
+    # Independent reviewer approves and applies fix -> new dataset version 2 + audit entry
+    r_apply = client.post(
+        f"/api/datasets/{ds_id}/cleaning-fixes/apply",
+        headers=hdr_rev,
+        json={
+            "approved_fix_ids": [status_fix["fix_id"]],
+            "fix_values": {status_fix["fix_id"]: "Available"},
+        },
+    )
+    assert r_apply.status_code == 200
+    body = r_apply.get_json()
+    assert body["source_version"] == 1
+    assert body["new_version"] == 2
+    assert body["new_dataset_id"] != ds_id
+    assert len(body["checksum"]) == 64
+    assert body["audit_entries"][0]["decision"] == "approved"
+    assert body["audit_entries"][0]["decided_by"] == "cf_reviewer"
+
+    # Audit history persisted & visible via GET
+    r_hist = client.get(f"/api/datasets/{ds_id}/cleaning-fixes", headers=hdr_owner)
+    assert len(r_hist.get_json()["audit_history"]) == 1
+    assert r_hist.get_json()["audit_history"][0]["new_version"] == 2
