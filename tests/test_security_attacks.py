@@ -52,11 +52,13 @@ def test_approval_binding_cross_action_expiry_and_duplicates():
     with pytest.raises(ValueError, match="Duplicate approval_id"):
         mgr.create_request(req)
 
+    from hitl.auth import create_jwt_token
+
     # Unauthorized approver role rejected
     with pytest.raises(UnauthorizedActionError, match="not authorized"):
-        mgr.decide("app_report_1", "approved", decided_by="viewer_user", approver_role="viewer")
+        mgr.decide("app_report_1", "approved", create_jwt_token("viewer_user", role="viewer"))
 
-    mgr.decide("app_report_1", "approved", decided_by="admin_user", approver_role="admin")
+    mgr.decide("app_report_1", "approved", create_jwt_token("admin_user", role="admin"))
 
     # Cross-action reuse blocked
     with pytest.raises(UnauthorizedActionError, match="issued for 'final_report_publication'"):
@@ -72,7 +74,7 @@ def test_approval_binding_cross_action_expiry_and_duplicates():
             expires_at="2020-01-01T00:00:00+00:00",
         )
     )
-    mgr.decide("app_expired", "approved", decided_by="admin_user", approver_role="admin")
+    mgr.decide("app_expired", "approved", create_jwt_token("admin_user", role="admin"))
     with pytest.raises(UnauthorizedActionError, match="expired"):
         mgr.enforce("external_action", approval_id="app_expired")
 
@@ -84,10 +86,10 @@ def test_decide_with_verified_jwt_token():
     mgr.create_request(ApprovalRequest(approval_id="app_jwt", action="external_action", reason="R", impact="I"))
     viewer_tok = create_jwt_token("bob", role="viewer")
     with pytest.raises(UnauthorizedActionError):
-        mgr.decide_with_token("app_jwt", "approved", viewer_tok)
+        mgr.decide("app_jwt", "approved", viewer_tok)
 
     admin_tok = create_jwt_token("alice", role="admin")
-    req = mgr.decide_with_token("app_jwt", "approved", admin_tok)
+    req = mgr.decide("app_jwt", "approved", admin_tok)
     assert req.status == "approved"
     assert mgr.get_audit_log()[-1].decided_by == "alice"
 

@@ -71,25 +71,25 @@ class ApprovalManager:
         self._save()
         return req
 
-    def decide_with_token(
+    def decide(
         self,
         approval_id: str,
         decision: str,
         auth_token: str,
     ) -> ApprovalRequest:
-        """Authenticate approver identity and role from a verified JWT token."""
+        """Public approval-decision entry point: requires a verified JWT token."""
         try:
             user_id, role = verify_jwt_token(auth_token)
         except ValueError as exc:
             raise UnauthorizedActionError(f"Invalid approver token: {exc}") from exc
-        return self.decide(approval_id=approval_id, decision=decision, decided_by=user_id, approver_role=role)
+        return self._decide_internal(approval_id=approval_id, decision=decision, decided_by=user_id, approver_role=role)
 
-    def decide(
+    def _decide_internal(
         self,
         approval_id: str,
         decision: str,
-        decided_by: str = "human_reviewer",
-        approver_role: str = "admin",
+        decided_by: str,
+        approver_role: str,
     ) -> ApprovalRequest:
         if approver_role not in ALLOWED_APPROVER_ROLES:
             raise UnauthorizedActionError(f"Role '{approver_role}' is not authorized to decide approvals.")

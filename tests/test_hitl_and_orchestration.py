@@ -5,6 +5,7 @@ import pytest
 
 from hitl.approval_manager import ApprovalManager, ApprovalRequest
 from hitl.approval_policy import UnauthorizedActionError
+from hitl.auth import create_jwt_token
 from hitl.feedback import FeedbackStore
 from orchestration.checkpointing import DurableCheckpointer
 from orchestration.graph import RealEstateWorkflowGraph
@@ -27,7 +28,7 @@ def test_backend_approval_enforcement_and_audit():
     with pytest.raises(UnauthorizedActionError):
         mgr.enforce("final_report_publication", approval_id="app_1")
 
-    mgr.decide("app_1", "approved", decided_by="director")
+    mgr.decide("app_1", "approved", create_jwt_token("director", role="admin"))
     mgr.enforce("final_report_publication", approval_id="app_1")
     assert len(mgr.get_audit_log()) == 1
 
@@ -47,7 +48,7 @@ def test_workflow_pause_resume_and_idempotency(tmp_path: Path):
     assert paused.current_node == "human_approval"
 
     # Human approves
-    mgr.decide(paused.pending_approval_id, "approved", decided_by="analyst")
+    mgr.decide(paused.pending_approval_id, "approved", create_jwt_token("analyst", role="admin"))
     completed = graph.resume("task_100")
     assert completed.execution_status == "completed"
     assert completed.final_report["status"] == "published"
@@ -67,7 +68,7 @@ def test_approval_survives_process_restart(tmp_path: Path):
     paused = graph1.run(AgentState(task_id="task_restart", dataset_ids=["ds_1"], user_query="Test"), require_final_approval=True)
     assert paused.execution_status == "paused"
 
-    mgr1.decide(paused.pending_approval_id, "approved", decided_by="admin_1", approver_role="admin")
+    mgr1.decide(paused.pending_approval_id, "approved", create_jwt_token("admin_1", role="admin"))
 
     # Simulate process restart with fresh instances
     mgr2 = ApprovalManager(storage_path=app_file)
