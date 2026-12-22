@@ -243,5 +243,34 @@ def analyze():
     })
 
 
+@app.route("/api/approvals/<approval_id>", methods=["GET"])
+def get_approval(approval_id: str):
+    try:
+        _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    req = workflow_graph.approval_manager.get_request(approval_id)
+    if not req:
+        return jsonify({"error": "Approval request not found."}), 404
+    return jsonify(req.model_dump()), 200
+
+
+@app.route("/api/approvals/<approval_id>/decide", methods=["POST"])
+def decide_approval(approval_id: str):
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return jsonify({"error": "Missing Authorization Bearer token."}), 401
+    token = auth_header[len("Bearer "):].strip()
+    payload = request.get_json(silent=True) or {}
+    decision = str(payload.get("decision") or "").strip()
+    try:
+        req = workflow_graph.approval_manager.decide(approval_id, decision, token)
+    except UnauthorizedActionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except (KeyError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(req.model_dump()), 200
+
+
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=5050, debug=False)

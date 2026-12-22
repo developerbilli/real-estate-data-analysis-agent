@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -25,8 +26,11 @@ class DurableCheckpointer:
 
     def save(self, state: AgentState) -> None:
         target = self._path(state.task_id)
-        tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(state.model_dump_json(indent=2), encoding="utf-8")
+        tmp = target.with_name(f"{state.task_id}.{uuid.uuid4().hex}.tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(state.model_dump_json(indent=2))
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, target)
 
     def load(self, task_id: str) -> Optional[AgentState]:

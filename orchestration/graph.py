@@ -53,6 +53,8 @@ class RealEstateWorkflowGraph:
             state.completed_steps.append("load_dataset")
             self.tracer.record("load_dataset", "ok", t0, dataset_ids=state.dataset_ids)
             self.checkpointer.save(state)
+        elif dataset_path is not None:
+            rows = self.loader.load(dataset_path).rows
 
         if "metrics_analysis" not in state.completed_steps and rows:
             t0 = time.perf_counter()
@@ -107,11 +109,10 @@ class RealEstateWorkflowGraph:
                 reason="Policy requires human approval before publishing final report.",
                 impact="Publishes analytical report.",
                 proposed_changes={"task_id": state.task_id, "dataset_ids": state.dataset_ids},
+                dataset_id=state.dataset_ids[0] if state.dataset_ids else None,
+                dataset_version=1,
+                request_id=state.task_id,
             )
-            req.dataset_id = state.dataset_ids[0] if state.dataset_ids else None
-            req.dataset_version = 1
-            req.request_id = state.task_id
-            self.approval_manager._save()
             state.pending_approval_id = req.approval_id
             state.current_node = "human_approval"
             state.execution_status = "paused"
