@@ -8,7 +8,9 @@ services:
   real-estate-agent:
     build: .
     ports:
-      - "5050:5050"
+      - "127.0.0.1:5050:5050"
+    security_opt:
+      - no-new-privileges:true
     environment:
       - OLLAMA_MODEL=qwen2.5:7b
       - OLLAMA_URL=http://ollama:11434/api/generate

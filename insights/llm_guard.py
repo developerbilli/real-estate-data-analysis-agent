@@ -9,8 +9,8 @@ MAX_LLM_OUTPUT_CHARS = 4000
 
 
 class InsightOutput(BaseModel):
-    title: str
-    explanation: str
+    title: str = Field(min_length=1, max_length=120)
+    explanation: str = Field(min_length=1, max_length=1000)
     metric_ids: List[str] = Field(default_factory=list)
     risk_ids: List[str] = Field(default_factory=list)
     confidence: float = Field(ge=0.0, le=1.0)
