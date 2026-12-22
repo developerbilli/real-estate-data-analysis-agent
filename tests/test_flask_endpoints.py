@@ -119,3 +119,23 @@ def test_app_managed_register_and_login():
         json={"question": "How many residential projects?", "dataset_id": ds_id},
     )
     assert r_an.status_code == 200
+
+    # Another analyst cannot retrieve charlie_sec's approval
+    client.post("/api/auth/register", json={"user_id": "dave_sec", "password": "StrongPassword123"})
+    dave_token = client.post("/api/auth/login", json={"user_id": "dave_sec", "password": "StrongPassword123"}).get_json()["access_token"]
+    from app import workflow_graph
+    from hitl.approval_manager import ApprovalRequest
+    workflow_graph.approval_manager.create_request(
+        ApprovalRequest(
+            approval_id="app_charlie_only",
+            action="final_report_publication",
+            reason="Test",
+            impact="High",
+            dataset_id=ds_id,
+            dataset_version=1,
+            request_id="req_c1",
+            requested_by="charlie_sec",
+        )
+    )
+    r_get_dave = client.get("/api/approvals/app_charlie_only", headers={"Authorization": f"Bearer {dave_token}"})
+    assert r_get_dave.status_code == 403

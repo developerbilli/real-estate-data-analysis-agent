@@ -259,12 +259,14 @@ def analyze():
 @app.route("/api/approvals/<approval_id>", methods=["GET"])
 def get_approval(approval_id: str):
     try:
-        _require_authenticated_user()
+        user_id, role = _require_authenticated_user()
     except PermissionError as exc:
         return jsonify({"error": str(exc)}), 401
     req = workflow_graph.approval_manager.get_request(approval_id)
     if not req:
         return jsonify({"error": "Approval request not found."}), 404
+    if role not in ("admin", "approver") and req.requested_by != user_id:
+        return jsonify({"error": "Forbidden: cannot access another user's approval."}), 403
     return jsonify(req.model_dump()), 200
 
 
