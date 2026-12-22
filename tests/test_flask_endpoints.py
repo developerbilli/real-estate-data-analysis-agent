@@ -164,6 +164,8 @@ def test_logout_revokes_jwt_token():
 
 
 def test_separation_of_duties_http_endpoint():
+    import sqlite3
+    from app import DATASET_DB_PATH
     client = app.test_client()
     client.post("/api/auth/register", json={"user_id": "sod_admin", "password": "SodPassword123"})
     with sqlite3.connect(DATASET_DB_PATH) as conn:
