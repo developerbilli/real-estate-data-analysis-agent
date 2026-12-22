@@ -105,3 +105,20 @@ def verify_jwt_token(token: str, secret: str = "") -> Tuple[str, str]:
     if role not in ALLOWED_JWT_ROLES:
         raise ValueError(f"Invalid JWT role '{role}'.")
     return user_id, role
+
+
+def hash_password(password: str, salt: bytes = b"") -> str:
+    if len(password) < 8:
+        raise ValueError("Password must be at least 8 characters long.")
+    use_salt = salt or os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), use_salt, 100_000)
+    return f"{use_salt.hex()}:{dk.hex()}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt_hex, dk_hex = stored_hash.split(":", 1)
+        expected = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 100_000)
+        return hmac.compare_digest(expected.hex(), dk_hex)
+    except (ValueError, TypeError):
+        return False

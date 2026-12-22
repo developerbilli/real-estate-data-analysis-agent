@@ -82,3 +82,32 @@ def test_concurrent_flask_analyze_requests():
     with ThreadPoolExecutor(max_workers=4) as pool:
         statuses = list(pool.map(_call, questions))
     assert all(s == 200 for s in statuses)
+
+
+def test_app_managed_register_and_login():
+    client = app.test_client()
+    r_reg = client.post("/api/auth/register", json={"user_id": "charlie_sec", "password": "StrongPassword123"})
+    assert r_reg.status_code in (201, 409)
+
+    r_bad = client.post("/api/auth/login", json={"user_id": "charlie_sec", "password": "wrong"})
+    assert r_bad.status_code == 401
+
+    r_ok = client.post("/api/auth/login", json={"user_id": "charlie_sec", "password": "StrongPassword123"})
+    assert r_ok.status_code == 200
+    token = r_ok.get_json()["access_token"]
+
+    r_up = client.post(
+        "/api/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        data={"file": (io.BytesIO(b"unit_id,project_id,availability_status,price,area_sqft\nU1,P1,Available,5000000,1000\n"), "u.csv")},
+        content_type="multipart/form-data",
+    )
+    assert r_up.status_code == 200
+    ds_id = r_up.get_json()["dataset_id"]
+
+    r_an = client.post(
+        "/api/analyze",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"question": "How many residential projects?", "dataset_id": ds_id},
+    )
+    assert r_an.status_code == 200

@@ -11,7 +11,7 @@ from werkzeug.utils import secure_filename
 
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import UnauthorizedActionError
-from hitl.auth import get_jwt_secret, verify_jwt_token
+from hitl.auth import create_jwt_token, get_jwt_secret, hash_password, verify_jwt_token, verify_password
 from hitl.security import authorize_action, safe_upload_path
 from orchestration.checkpointing import DurableCheckpointer
 from orchestration.graph import RealEstateWorkflowGraph
@@ -40,6 +40,15 @@ def _init_dataset_db() -> None:
                 owner TEXT NOT NULL,
                 path TEXT NOT NULL,
                 filename TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id TEXT PRIMARY KEY,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL
             )
             """
         )
@@ -109,6 +118,40 @@ def ready():
 @app.route("/")
 def index():
     return render_template("index.html")
+
+
+@app.route("/api/auth/register", methods=["POST"])
+def register_user():
+    payload = request.get_json(silent=True) or {}
+    user_id = str(payload.get("user_id") or "").strip()
+    password = str(payload.get("password") or "")
+    if not user_id:
+        return jsonify({"error": "user_id is required."}), 400
+    try:
+        pw_hash = hash_password(password)
+        with sqlite3.connect(DATASET_DB_PATH) as conn:
+            conn.execute(
+                "INSERT INTO users (user_id, password_hash, role) VALUES (?, ?, ?)",
+                (user_id, pw_hash, "analyst"),
+            )
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "User already exists."}), 409
+    return jsonify({"user_id": user_id, "role": "analyst"}), 201
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def login_user():
+    payload = request.get_json(silent=True) or {}
+    user_id = str(payload.get("user_id") or "").strip()
+    password = str(payload.get("password") or "")
+    with sqlite3.connect(DATASET_DB_PATH) as conn:
+        row = conn.execute("SELECT password_hash, role FROM users WHERE user_id = ?", (user_id,)).fetchone()
+    if not row or not verify_password(password, row[0]):
+        return jsonify({"error": "Invalid credentials."}), 401
+    token = create_jwt_token(user_id=user_id, role=row[1])
+    return jsonify({"access_token": token, "token_type": "Bearer"}), 200
 
 
 @app.route("/api/upload", methods=["POST"])
