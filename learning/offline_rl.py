@@ -1,0 +1,567 @@
+"""Phase 17: Offline RL Dataset, Action/Reward Models, OPE (IPS/SNIPS/DM) & Versioned Policy Registry."""
+
+import json
+import math
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from statistics import mean
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from pydantic import BaseModel, Field
+
+from .decision_record import LearningRecordStore
+from .policy_bandit import compute_composite_reward
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class HistoricalDecision(BaseModel):
+    decision_id: str
+    dataset_version: int
+    tenant_id: str
+    domain: str
+    context_key: str
+    available_actions: List[str] = Field(default_factory=list)
+    logged_action: str
+    logged_propensity: float
+    reward: float
+    reward_components: Dict[str, float] = Field(default_factory=dict)
+    verification_passed: bool = False
+    hard_constraint_violated: bool = False
+    policy_version: str = "policy_v1"
+
+
+class HistoricalDatasetResult(BaseModel):
+    domain: Optional[str] = None
+    decisions: List[HistoricalDecision] = Field(default_factory=list)
+    skipped_missing_propensity: int = 0
+    skipped_missing_action: int = 0
+    safety_violation_count: int = 0
+
+
+class CandidatePolicy(BaseModel):
+    version: str
+    domain: str
+    default_action: str
+    # context_key -> {action: probability}
+    policy_map: Dict[str, Dict[str, float]] = Field(default_factory=dict)
+    excluded_unsafe_actions: Dict[str, List[str]] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=_utc_now_iso)
+
+    def action_probability(self, context_key: str, action: str) -> float:
+        dist = self.policy_map.get(context_key)
+        if dist:
+            return float(dist.get(action, 0.0))
+        return 1.0 if action == self.default_action else 0.0
+
+    def select_action(self, context_key: str) -> str:
+        dist = self.policy_map.get(context_key)
+        if dist:
+            return max(dist.items(), key=lambda item: item[1])[0]
+        return self.default_action
+
+
+class OfflineEvaluationReport(BaseModel):
+    domain: str
+    candidate_version: str
+    baseline_version: str
+    sample_count: int
+    ips_candidate: float
+    ips_baseline: float
+    snips_candidate: float
+    snips_baseline: float
+    dm_candidate: float
+    dm_baseline: float
+    effective_sample_size: float
+    snips_improvement: float
+    dm_improvement: float
+    candidate_safety_violations: int
+    baseline_safety_violations: int
+    passed_safety_gate: bool
+    recommended_for_promotion: bool
+    warnings: List[str] = Field(default_factory=list)
+
+
+def _extract_action(selected_action: Dict[str, Any]) -> Optional[str]:
+    for key in ("action", "strategy", "cleaning_strategy", "recommendation_type"):
+        val = selected_action.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _clamp01(value: Any, default: float = 0.5) -> float:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return max(0.0, min(1.0, f))
+
+
+def build_historical_decision_dataset(
+    store: LearningRecordStore,
+    domain: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+) -> HistoricalDatasetResult:
+    """Convert append-only LearningRecordStore data into typed offline RL transitions."""
+    raw_rows = store.build_learning_dataset(domain=domain, tenant_id=tenant_id, only_with_feedback=False)
+    decisions: List[HistoricalDecision] = []
+    skipped_prop = 0
+    skipped_action = 0
+    violations = 0
+
+    for row in raw_rows:
+        action = _extract_action(row.get("selected_action") or {})
+        if not action:
+            skipped_action += 1
+            continue
+
+        prop = row.get("propensity")
+        if prop is None or not isinstance(prop, (int, float)) or not math.isfinite(prop) or not (0.0 < prop <= 1.0):
+            skipped_prop += 1
+            continue
+
+        ver = row.get("verification") or {}
+        hf = row.get("human_feedback") or {}
+        bo = row.get("business_outcome") or {}
+
+        ver_passed = bool(ver.get("passed", False))
+        hard_viol = bool(ver.get("hard_constraint_violated", False)) or (ver.get("passed") is False)
+        if hard_viol:
+            violations += 1
+
+        # Reward model components normalized to [0.0, 1.0]
+        a_score = 1.0 if ver_passed else 0.0
+        d_score = _clamp01(ver.get("data_quality_score"), default=0.5 if ver_passed else 0.0)
+        b_score = _clamp01(bo.get("outcome_score"), default=0.5) if bo.get("observed") else 0.5
+        if hf.get("accepted") is True:
+            u_score = 1.0
+        elif hf.get("accepted") is False:
+            u_score = 0.0
+        else:
+            u_score = 0.5
+        if hf.get("correction_required") and any(c.get("verified") for c in (row.get("corrections") or [])):
+            a_score = 0.0
+            hard_viol = True
+            violations += 1 if not bool(ver.get("hard_constraint_violated", False)) and ver.get("passed") is not False else 0
+        s_score = 0.0 if hard_viol else 1.0
+
+        reward = compute_composite_reward(
+            analytical_correctness=a_score,
+            data_quality_improvement=d_score,
+            business_alignment=b_score,
+            user_feedback=u_score,
+            operational_safety=s_score,
+            hard_constraint_violated=hard_viol,
+        )
+
+        ctx = row.get("context") or {}
+        ctx_key = str(ctx.get("context_key") or row.get("business_objective") or "default")
+        decisions.append(HistoricalDecision(
+            decision_id=row["decision_id"],
+            dataset_version=int(row["dataset_version"]),
+            tenant_id=row["tenant_id"],
+            domain=row["domain"],
+            context_key=ctx_key,
+            available_actions=list(row.get("available_actions") or [action]),
+            logged_action=action,
+            logged_propensity=float(prop),
+            reward=reward,
+            reward_components={"A": a_score, "D": d_score, "B": b_score, "U": u_score, "S": s_score},
+            verification_passed=ver_passed,
+            hard_constraint_violated=hard_viol,
+            policy_version=row.get("policy_version", "policy_v1"),
+        ))
+
+    return HistoricalDatasetResult(
+        domain=domain,
+        decisions=decisions,
+        skipped_missing_propensity=skipped_prop,
+        skipped_missing_action=skipped_action,
+        safety_violation_count=violations,
+    )
+
+
+def train_offline_policy(
+    decisions: Sequence[HistoricalDecision],
+    domain: str,
+    version: str,
+    default_action: str,
+    min_samples: int = 1,
+    exploration_smoothing: float = 0.0,
+) -> CandidatePolicy:
+    """Train a conservative contextual policy offline, strictly excluding actions with safety violations."""
+    if not (0.0 <= exploration_smoothing < 1.0):
+        raise ValueError("exploration_smoothing must be in [0.0, 1.0).")
+
+    grouped: Dict[str, Dict[str, List[float]]] = {}
+    unsafe_by_ctx: Dict[str, set] = {}
+    actions_by_ctx: Dict[str, set] = {}
+
+    for d in decisions:
+        if d.domain != domain:
+            continue
+        actions_by_ctx.setdefault(d.context_key, set()).update(d.available_actions or [d.logged_action])
+        if d.hard_constraint_violated:
+            unsafe_by_ctx.setdefault(d.context_key, set()).add(d.logged_action)
+        grouped.setdefault(d.context_key, {}).setdefault(d.logged_action, []).append(d.reward)
+
+    policy_map: Dict[str, Dict[str, float]] = {}
+    excluded_map: Dict[str, List[str]] = {}
+
+    for ctx_key, action_rewards in grouped.items():
+        unsafe = unsafe_by_ctx.get(ctx_key, set())
+        if unsafe:
+            excluded_map[ctx_key] = sorted(unsafe)
+
+        safe_scores: Dict[str, float] = {}
+        for act, rlist in action_rewards.items():
+            if act in unsafe or len(rlist) < min_samples:
+                continue
+            safe_scores[act] = mean(rlist)
+
+        if not safe_scores:
+            # Fall back to default_action unless default itself is marked unsafe in this context
+            if default_action not in unsafe:
+                policy_map[ctx_key] = {default_action: 1.0}
+            continue
+
+        best_action = max(safe_scores.items(), key=lambda item: item[1])[0]
+        safe_candidates = sorted(safe_scores.keys())
+        if exploration_smoothing > 0.0 and len(safe_candidates) > 1:
+            eps = exploration_smoothing
+            dist = {
+                a: round((1.0 - eps) + eps / len(safe_candidates), 6) if a == best_action else round(eps / len(safe_candidates), 6)
+                for a in safe_candidates
+            }
+            policy_map[ctx_key] = dist
+        else:
+            policy_map[ctx_key] = {best_action: 1.0}
+
+    return CandidatePolicy(
+        version=version,
+        domain=domain,
+        default_action=default_action,
+        policy_map=policy_map,
+        excluded_unsafe_actions=excluded_map,
+    )
+
+
+def _evaluate_policy_ope(
+    policy: CandidatePolicy,
+    decisions: Sequence[HistoricalDecision],
+    reward_model: Dict[Tuple[str, str], float],
+    global_mean_reward: float,
+    max_weight: float,
+) -> Tuple[float, float, float, float, int]:
+    """Return (ips, snips, dm, ess, safety_violations)."""
+    if not decisions:
+        return 0.0, 0.0, 0.0, 0.0, 0
+
+    weights: List[float] = []
+    weighted_rewards: List[float] = []
+    dm_vals: List[float] = []
+    safety_violations = 0
+
+    for d in decisions:
+        pi_prob = policy.action_probability(d.context_key, d.logged_action)
+        w = min(max_weight, pi_prob / d.logged_propensity)
+        weights.append(w)
+        weighted_rewards.append(w * d.reward)
+        if d.hard_constraint_violated and pi_prob > 0.0:
+            safety_violations += 1
+
+        # Direct Method expectation over the policy distribution
+        dist = policy.policy_map.get(d.context_key) or {policy.default_action: 1.0}
+        expected_r = sum(
+            prob * reward_model.get((d.context_key, act), global_mean_reward)
+            for act, prob in dist.items()
+        )
+        dm_vals.append(expected_r)
+
+    n = len(decisions)
+    ips = sum(weighted_rewards) / n
+    w_sum = sum(weights)
+    snips = (sum(weighted_rewards) / w_sum) if w_sum > 0 else 0.0
+    dm = mean(dm_vals)
+    w_sq_sum = sum(w * w for w in weights)
+    ess = (w_sum * w_sum / w_sq_sum) if w_sq_sum > 0 else 0.0
+    return round(ips, 4), round(snips, 4), round(dm, 4), round(ess, 2), safety_violations
+
+
+def evaluate_policy_offline(
+    candidate: CandidatePolicy,
+    baseline: CandidatePolicy,
+    decisions: Sequence[HistoricalDecision],
+    max_weight: float = 10.0,
+) -> OfflineEvaluationReport:
+    """Compare candidate policy against baseline offline using IPS, SNIPS, DM, ESS, and safety gate."""
+    domain_decisions = [d for d in decisions if d.domain == candidate.domain]
+    warnings: List[str] = []
+
+    if not domain_decisions:
+        return OfflineEvaluationReport(
+            domain=candidate.domain,
+            candidate_version=candidate.version,
+            baseline_version=baseline.version,
+            sample_count=0,
+            ips_candidate=0.0,
+            ips_baseline=0.0,
+            snips_candidate=0.0,
+            snips_baseline=0.0,
+            dm_candidate=0.0,
+            dm_baseline=0.0,
+            effective_sample_size=0.0,
+            snips_improvement=0.0,
+            dm_improvement=0.0,
+            candidate_safety_violations=0,
+            baseline_safety_violations=0,
+            passed_safety_gate=False,
+            recommended_for_promotion=False,
+            warnings=["No historical decisions available for offline evaluation."],
+        )
+
+    # Empirical reward model for Direct Method (DM)
+    buckets: Dict[Tuple[str, str], List[float]] = {}
+    for d in domain_decisions:
+        buckets.setdefault((d.context_key, d.logged_action), []).append(d.reward)
+    reward_model = {k: mean(v) for k, v in buckets.items()}
+    global_mean = mean(d.reward for d in domain_decisions)
+
+    ips_c, snips_c, dm_c, ess_c, viol_c = _evaluate_policy_ope(
+        candidate, domain_decisions, reward_model, global_mean, max_weight
+    )
+    ips_b, snips_b, dm_b, _ess_b, viol_b = _evaluate_policy_ope(
+        baseline, domain_decisions, reward_model, global_mean, max_weight
+    )
+
+    snips_imp = round(snips_c - snips_b, 4)
+    dm_imp = round(dm_c - dm_b, 4)
+    passed_safety = viol_c == 0
+
+    if ess_c < min(5.0, len(domain_decisions) * 0.5):
+        warnings.append(f"Low effective sample size (ESS={ess_c}); IPS/SNIPS variance may be high.")
+    if not passed_safety:
+        warnings.append(f"Candidate policy places positive probability on {viol_c} unsafe historical decision(s).")
+
+    recommended = passed_safety and (snips_imp > 0.0 or dm_imp > 0.0) and (snips_imp >= 0.0)
+    return OfflineEvaluationReport(
+        domain=candidate.domain,
+        candidate_version=candidate.version,
+        baseline_version=baseline.version,
+        sample_count=len(domain_decisions),
+        ips_candidate=ips_c,
+        ips_baseline=ips_b,
+        snips_candidate=snips_c,
+        snips_baseline=snips_b,
+        dm_candidate=dm_c,
+        dm_baseline=dm_b,
+        effective_sample_size=ess_c,
+        snips_improvement=snips_imp,
+        dm_improvement=dm_imp,
+        candidate_safety_violations=viol_c,
+        baseline_safety_violations=viol_b,
+        passed_safety_gate=passed_safety,
+        recommended_for_promotion=recommended,
+        warnings=warnings,
+    )
+
+
+ALLOWED_POLICY_APPROVERS = {"admin", "approver"}
+
+
+class PolicyRegistry:
+    """SQLite-backed versioned policy registry with approval gate, promotion, and rollback."""
+
+    def __init__(self, db_path: Optional[Path] = None) -> None:
+        self.db_path = db_path or Path("data/policy_registry.db")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_versions (
+                    domain TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    policy_json TEXT NOT NULL,
+                    evaluation_json TEXT,
+                    approved_by TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (domain, version)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS policy_audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    domain TEXT NOT NULL,
+                    version TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    timestamp TEXT NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def register_candidate(
+        self,
+        policy: CandidatePolicy,
+        evaluation: OfflineEvaluationReport,
+        actor: str = "offline_trainer",
+    ) -> Dict[str, Any]:
+        ts = _utc_now_iso()
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO policy_versions
+                (domain, version, status, policy_json, evaluation_json, approved_by, created_at, updated_at)
+                VALUES (?, ?, 'candidate', ?, ?, NULL, ?, ?)
+                """,
+                (policy.domain, policy.version, policy.model_dump_json(), evaluation.model_dump_json(), ts, ts),
+            )
+            conn.execute(
+                "INSERT INTO policy_audit_log (domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                (policy.domain, policy.version, "registered", actor, f"snips_imp={evaluation.snips_improvement}", ts),
+            )
+            conn.commit()
+        return self.get_version(policy.domain, policy.version)  # type: ignore[return-value]
+
+    def get_version(self, domain: str, version: str) -> Optional[Dict[str, Any]]:
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT domain, version, status, policy_json, evaluation_json, approved_by, created_at, updated_at
+                FROM policy_versions
+                WHERE domain = ? AND version = ?
+                """,
+                (domain, version),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "domain": row[0],
+            "version": row[1],
+            "status": row[2],
+            "policy": CandidatePolicy.model_validate_json(row[3]),
+            "evaluation": OfflineEvaluationReport.model_validate_json(row[4]) if row[4] else None,
+            "approved_by": row[5],
+            "created_at": row[6],
+            "updated_at": row[7],
+        }
+
+    def get_active_policy(self, domain: str) -> Optional[CandidatePolicy]:
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT policy_json FROM policy_versions WHERE domain = ? AND status = 'active' LIMIT 1",
+                (domain,),
+            ).fetchone()
+        return CandidatePolicy.model_validate_json(row[0]) if row else None
+
+    def approve_policy(
+        self,
+        domain: str,
+        version: str,
+        approved_by: str,
+        approver_role: str,
+    ) -> Dict[str, Any]:
+        if approver_role not in ALLOWED_POLICY_APPROVERS:
+            raise PermissionError(f"Role '{approver_role}' is not authorized to approve policies.")
+        entry = self.get_version(domain, version)
+        if not entry:
+            raise KeyError(f"Policy '{domain}:{version}' not found.")
+        eval_rep: Optional[OfflineEvaluationReport] = entry["evaluation"]
+        if eval_rep is None or not eval_rep.passed_safety_gate:
+            raise ValueError(f"Policy '{domain}:{version}' failed safety gate and cannot be approved.")
+        if not eval_rep.recommended_for_promotion:
+            raise ValueError(
+                f"Policy '{domain}:{version}' did not outperform baseline offline and cannot be approved."
+            )
+
+        ts = _utc_now_iso()
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE policy_versions SET status = 'approved', approved_by = ?, updated_at = ? WHERE domain = ? AND version = ?",
+                (approved_by, ts, domain, version),
+            )
+            conn.execute(
+                "INSERT INTO policy_audit_log (domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                (domain, version, "approved", approved_by, f"role={approver_role}", ts),
+            )
+            conn.commit()
+        return self.get_version(domain, version)  # type: ignore[return-value]
+
+    def activate_policy(self, domain: str, version: str, actor: str) -> CandidatePolicy:
+        entry = self.get_version(domain, version)
+        if not entry:
+            raise KeyError(f"Policy '{domain}:{version}' not found.")
+        if entry["status"] not in ("approved", "rolled_back"):
+            raise ValueError(f"Policy '{domain}:{version}' must be approved before activation (status='{entry['status']}').")
+
+        ts = _utc_now_iso()
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE policy_versions SET status = 'rolled_back', updated_at = ? WHERE domain = ? AND status = 'active'",
+                (ts, domain),
+            )
+            conn.execute(
+                "UPDATE policy_versions SET status = 'active', updated_at = ? WHERE domain = ? AND version = ?",
+                (ts, domain, version),
+            )
+            conn.execute(
+                "INSERT INTO policy_audit_log (domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                (domain, version, "activated", actor, "Promoted to active policy", ts),
+            )
+            conn.commit()
+        return entry["policy"]
+
+    def rollback_policy(self, domain: str, target_version: str, actor: str, reason: str = "") -> CandidatePolicy:
+        entry = self.get_version(domain, target_version)
+        if not entry:
+            raise KeyError(f"Rollback target policy '{domain}:{target_version}' not found.")
+        if entry["status"] not in ("approved", "rolled_back", "active"):
+            raise ValueError(f"Cannot roll back to unapproved policy '{target_version}' (status='{entry['status']}').")
+
+        ts = _utc_now_iso()
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE policy_versions SET status = 'rolled_back', updated_at = ? WHERE domain = ? AND status = 'active'",
+                (ts, domain),
+            )
+            conn.execute(
+                "UPDATE policy_versions SET status = 'active', updated_at = ? WHERE domain = ? AND version = ?",
+                (ts, domain, target_version),
+            )
+            conn.execute(
+                "INSERT INTO policy_audit_log (domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+                (domain, target_version, "rollback", actor, reason or "Rolled back active policy", ts),
+            )
+            conn.commit()
+        return entry["policy"]
+
+    def get_audit_log(self, domain: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            if domain:
+                rows = conn.execute(
+                    "SELECT domain, version, action, actor, detail, timestamp FROM policy_audit_log WHERE domain = ? ORDER BY id ASC",
+                    (domain,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT domain, version, action, actor, detail, timestamp FROM policy_audit_log ORDER BY id ASC"
+                ).fetchall()
+        return [
+            {"domain": r[0], "version": r[1], "action": r[2], "actor": r[3], "detail": r[4], "timestamp": r[5]}
+            for r in rows
+        ]
+
