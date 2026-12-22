@@ -7,6 +7,7 @@ from flask import Flask, jsonify, render_template, request
 from werkzeug.utils import secure_filename
 
 from hitl.approval_manager import ApprovalManager
+from hitl.auth import verify_jwt_token
 from hitl.security import safe_upload_path
 from orchestration.checkpointing import DurableCheckpointer
 from orchestration.graph import RealEstateWorkflowGraph
@@ -31,8 +32,16 @@ workflow_graph = RealEstateWorkflowGraph(
 )
 
 
-def _current_user_id() -> str:
-    return (request.headers.get("X-User-Id") or "anonymous").strip()
+def _require_authenticated_user() -> str:
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        raise PermissionError("Missing or invalid Authorization Bearer token.")
+    token = auth_header[len("Bearer "):].strip()
+    try:
+        user_id, _role = verify_jwt_token(token)
+        return user_id
+    except ValueError as exc:
+        raise PermissionError(str(exc)) from exc
 
 
 def _get_owned_dataset(dataset_id: str, user_id: str) -> Path:
@@ -63,6 +72,11 @@ def index():
 
 @app.route("/api/upload", methods=["POST"])
 def upload_dataset():
+    try:
+        user_id = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+
     if "file" not in request.files:
         return jsonify({"error": "No file provided."}), 400
     f = request.files["file"]
@@ -75,7 +89,7 @@ def upload_dataset():
     f.save(dest)
 
     DATASET_REPOSITORY[dataset_id] = {
-        "owner": _current_user_id(),
+        "owner": user_id,
         "path": dest,
         "filename": clean_name,
     }
@@ -84,6 +98,11 @@ def upload_dataset():
 
 @app.route("/api/analyze", methods=["POST"])
 def analyze():
+    try:
+        user_id = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+
     payload = request.get_json(silent=True) or {}
     if "dataset_path" in payload:
         return jsonify({"error": "Arbitrary dataset_path is not permitted; use dataset_id."}), 400
@@ -94,7 +113,7 @@ def analyze():
 
     dataset_id = payload.get("dataset_id") or "ds_default"
     try:
-        dataset_path = _get_owned_dataset(dataset_id, _current_user_id())
+        dataset_path = _get_owned_dataset(dataset_id, user_id)
     except KeyError as exc:
         return jsonify({"error": str(exc)}), 404
     except PermissionError as exc:
