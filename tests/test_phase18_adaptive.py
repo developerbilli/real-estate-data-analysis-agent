@@ -1,0 +1,217 @@
+"""Tests for Phase 18: Adaptive Real Estate Intelligence (Active Policy Integration, Personalization, Drift & Rollback)."""
+
+from pathlib import Path
+
+from hitl.approval_manager import ApprovalManager
+from learning.adaptive_controller import AdaptivePolicyController
+from learning.feedback_service import FeedbackLearningService
+from learning.offline_rl import (
+    CandidatePolicy,
+    PolicyRegistry,
+    build_historical_decision_dataset,
+    evaluate_policy_offline,
+    train_offline_policy,
+)
+from orchestration.checkpointing import DurableCheckpointer
+from orchestration.graph import RealEstateWorkflowGraph
+from orchestration.state import AgentState
+
+
+def _setup_controller(tmp_path: Path):
+    svc = FeedbackLearningService(
+        records_db_path=tmp_path / "lr.db",
+        policy_db_path=tmp_path / "lp.db",
+    )
+    reg = PolicyRegistry(db_path=tmp_path / "reg.db")
+    ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg)
+    return svc, reg, ctrl
+
+
+def test_adaptive_controller_uses_active_policy_and_falls_back_to_bandit(tmp_path: Path):
+    svc, reg, ctrl = _setup_controller(tmp_path)
+    candidates = ["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"]
+
+    # Before any promoted policy exists, falls back to contextual bandit
+    choice_fb = ctrl.choose_strategy("data_cleaning", "inventory_risk", candidates, tenant_id="org_a")
+    assert choice_fb["source"] == "bandit_fallback"
+    assert choice_fb["selected_action"] in candidates
+
+    # Promote an approved safe policy v2
+    for i in range(4):
+        d_bad = svc.record_decision(
+            decision_id=f"bad_{i}",
+            dataset_version=1,
+            business_objective="inventory_risk",
+            domain="data_cleaning",
+            context={"context_key": "inventory_risk"},
+            selected_action={"cleaning_strategy": "drop_incomplete"},
+            available_actions=candidates,
+            propensity=0.5,
+            tenant_id="org_a",
+        )
+        svc.record_verification_outcome(d_bad.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+
+        d_ok = svc.record_decision(
+            decision_id=f"ok_{i}",
+            dataset_version=1,
+            business_objective="inventory_risk",
+            domain="data_cleaning",
+            context={"context_key": "inventory_risk"},
+            selected_action={"cleaning_strategy": "contract_validation_and_quarantine"},
+            available_actions=candidates,
+            propensity=0.5,
+            tenant_id="org_a",
+        )
+        svc.record_verification_outcome(d_ok.decision_id, passed=True, data_quality_score=0.95)
+        svc.record_business_outcome(d_ok.decision_id, observed=True, outcome_score=0.9)
+
+    ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    baseline = CandidatePolicy(version="base_v1", domain="data_cleaning", default_action="drop_incomplete")
+    cand_v2 = train_offline_policy(ds.decisions, "data_cleaning", "clean_v2", default_action="contract_validation_and_quarantine")
+    ev = evaluate_policy_offline(cand_v2, baseline, ds.decisions)
+    reg.register_candidate(cand_v2, ev)
+    reg.approve_policy("data_cleaning", "clean_v2", approved_by="admin1", approver_role="admin")
+    reg.activate_policy("data_cleaning", "clean_v2", actor="admin1")
+
+    choice_active = ctrl.choose_strategy("data_cleaning", "inventory_risk", candidates, tenant_id="org_a")
+    assert choice_active["source"] == "active_policy"
+    assert choice_active["policy_version"] == "clean_v2"
+    assert choice_active["selected_action"] == "contract_validation_and_quarantine"
+
+
+def test_drift_monitoring_and_automatic_rollback(tmp_path: Path):
+    svc, reg, ctrl = _setup_controller(tmp_path)
+    # Seed good historical data to approve v1 and v2
+    for i in range(4):
+        d_b = svc.record_decision(
+            decision_id=f"b_{i}", dataset_version=1, business_objective="obj",
+            domain="data_cleaning", context={"context_key": "obj"},
+            selected_action={"cleaning_strategy": "drop_incomplete"},
+            available_actions=["drop_incomplete", "preserve"], propensity=0.5,
+        )
+        svc.record_verification_outcome(d_b.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+
+        d_g = svc.record_decision(
+            decision_id=f"g_{i}", dataset_version=1, business_objective="obj",
+            domain="data_cleaning", context={"context_key": "obj"},
+            selected_action={"cleaning_strategy": "preserve"},
+            available_actions=["drop_incomplete", "preserve"], propensity=0.5,
+        )
+        svc.record_verification_outcome(d_g.decision_id, passed=True, data_quality_score=0.95)
+
+    ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    base = CandidatePolicy(version="base_v0", domain="data_cleaning", default_action="drop_incomplete")
+    v1 = CandidatePolicy(version="v1", domain="data_cleaning", default_action="preserve")
+    v2 = CandidatePolicy(version="v2", domain="data_cleaning", default_action="preserve")
+    reg.register_candidate(v1, evaluate_policy_offline(v1, base, ds.decisions))
+    reg.approve_policy("data_cleaning", "v1", approved_by="admin1", approver_role="admin")
+    reg.activate_policy("data_cleaning", "v1", actor="admin1")
+    reg.register_candidate(v2, evaluate_policy_offline(v2, base, ds.decisions))
+    reg.approve_policy("data_cleaning", "v2", approved_by="admin1", approver_role="admin")
+    reg.activate_policy("data_cleaning", "v2", actor="admin1")
+    assert reg.get_active_policy("data_cleaning").version == "v2"
+
+    # Simulate sudden safety violation drift under v2
+    for i in range(5):
+        dd = svc.record_decision(
+            decision_id=f"drift_{i}", dataset_version=2, business_objective="obj",
+            domain="data_cleaning", context={"context_key": "obj"},
+            selected_action={"cleaning_strategy": "preserve"},
+            available_actions=["drop_incomplete", "preserve"], propensity=1.0,
+            policy_version="v2",
+        )
+        svc.record_verification_outcome(dd.decision_id, passed=False, data_quality_score=0.1, hard_constraint_violated=True)
+
+    result = ctrl.promote_or_rollback_on_drift(
+        domain="data_cleaning",
+        fallback_version="v1",
+        actor="drift_monitor",
+        baseline_mean_reward=0.6,
+        window_size=5,
+    )
+    assert result["drift_report"]["drift_detected"] is True
+    assert result["drift_report"]["recommended_action"] == "rollback"
+    assert result["rolled_back"] is True
+    assert result["active_policy_version"] == "v1"
+    assert reg.get_active_policy("data_cleaning").version == "v1"
+
+
+def test_phase18_canonical_workflow_personalization_and_metadata(tmp_path: Path):
+    svc, reg, ctrl = _setup_controller(tmp_path)
+    csv_file = tmp_path / "units_p18.csv"
+    csv_file.write_text(
+        "unit_id,project_id,availability_status,price,area_sqft,locality\n"
+        "U1,P1,Available,5000000,1000,Bopal\n"
+        "U2,P1,Sold,6500000,1200,Satellite\n",
+        encoding="utf-8",
+    )
+    graph = RealEstateWorkflowGraph(
+        checkpointer=DurableCheckpointer(tmp_path / "cp"),
+        approval_manager=ApprovalManager(storage_path=tmp_path / "app.db"),
+        feedback_service=svc,
+        adaptive_controller=ctrl,
+    )
+    state = graph.run(
+        AgentState(task_id="task_p18", dataset_ids=["ds_p18"], user_query="Assess unsold inventory"),
+        dataset_path=csv_file,
+        requested_by="dev_corp",
+        business_objective="reduce_unsold_inventory",
+    )
+    assert state.policy_metadata is not None
+    assert state.policy_metadata["source"] in ("active_policy", "bandit_fallback")
+    assert state.policy_metadata["tenant_id"] == "dev_corp"
+    ds = svc.export_learning_dataset(tenant_id="dev_corp", only_with_feedback=True)
+    assert len(ds) == 1
+    assert ds[0]["business_objective"] == "reduce_unsold_inventory"
+
+
+def test_phase18_policy_governance_api_isolated(tmp_path: Path, monkeypatch):
+    import sqlite3
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "DATASET_DB_PATH", tmp_path / "datasets.db")
+    svc = FeedbackLearningService(records_db_path=tmp_path / "lr.db", policy_db_path=tmp_path / "lp.db")
+    reg = PolicyRegistry(db_path=tmp_path / "reg.db")
+    ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg)
+    monkeypatch.setattr(app_module, "feedback_service", svc)
+    monkeypatch.setattr(app_module, "policy_registry", reg)
+    monkeypatch.setattr(app_module, "adaptive_controller", ctrl)
+    app_module._init_dataset_db()
+    app_module._ensure_security_tables()
+
+    client = app_module.app.test_client()
+    client.post("/api/auth/register", json={"user_id": "p18_analyst", "password": "Password12345"})
+    client.post("/api/auth/register", json={"user_id": "p18_admin", "password": "Password12345"})
+    with sqlite3.connect(tmp_path / "datasets.db") as conn:
+        conn.execute("UPDATE users SET role = 'admin' WHERE user_id = 'p18_admin'")
+        conn.commit()
+    hdr_analyst = {"Authorization": f"Bearer {client.post('/api/auth/login', json={'user_id': 'p18_analyst', 'password': 'Password12345'}).get_json()['access_token']}"}
+    hdr_admin = {"Authorization": f"Bearer {client.post('/api/auth/login', json={'user_id': 'p18_admin', 'password': 'Password12345'}).get_json()['access_token']}"}
+
+    # Analyst forbidden from policy governance
+    assert client.get("/api/policies/data_cleaning/status", headers=hdr_analyst).status_code == 403
+    assert client.post("/api/policies/data_cleaning/promote", headers=hdr_analyst, json={"version": "v1"}).status_code == 403
+
+    # Seed evaluated candidate policies
+    for i in range(3):
+        db = svc.record_decision(decision_id=f"pb_{i}", dataset_version=1, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "drop"}, available_actions=["drop", "keep"], propensity=0.5)
+        svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+        dg = svc.record_decision(decision_id=f"pg_{i}", dataset_version=1, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=0.5)
+        svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
+    ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    base = CandidatePolicy(version="v0", domain="data_cleaning", default_action="drop")
+    v1 = CandidatePolicy(version="v1", domain="data_cleaning", default_action="keep")
+    v2 = CandidatePolicy(version="v2", domain="data_cleaning", default_action="keep")
+    reg.register_candidate(v1, evaluate_policy_offline(v1, base, ds.decisions))
+    reg.register_candidate(v2, evaluate_policy_offline(v2, base, ds.decisions))
+
+    # Admin promotes v1 then v2, checks status, rolls back to v1
+    assert client.post("/api/policies/data_cleaning/promote", headers=hdr_admin, json={"version": "v1"}).status_code == 200
+    assert client.post("/api/policies/data_cleaning/promote", headers=hdr_admin, json={"version": "v2"}).status_code == 200
+    res_status = client.get("/api/policies/data_cleaning/status", headers=hdr_admin)
+    assert res_status.status_code == 200
+    assert res_status.get_json()["active_policy"]["version"] == "v2"
+
+    res_rb = client.post("/api/policies/data_cleaning/rollback", headers=hdr_admin, json={"target_version": "v1", "reason": "Test rollback"})
+    assert res_rb.status_code == 200
+    assert res_rb.get_json()["policy"]["version"] == "v1"

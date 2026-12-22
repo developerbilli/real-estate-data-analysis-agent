@@ -13,7 +13,9 @@ from werkzeug.utils import secure_filename
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import UnauthorizedActionError
 from hitl.auth import create_jwt_token, get_jwt_secret, hash_password, verify_jwt_token, verify_password
+from learning.adaptive_controller import AdaptivePolicyController
 from learning.feedback_service import FeedbackLearningService
+from learning.offline_rl import PolicyRegistry
 from hitl.security import authorize_action, safe_upload_path
 from ingestion.storage import DatasetStorage
 from orchestration.checkpointing import DurableCheckpointer
@@ -74,10 +76,16 @@ feedback_service = FeedbackLearningService(
     records_db_path=BASE_DIR / "data" / "learning_records.db",
     policy_db_path=BASE_DIR / "data" / "learning_policy.db",
 )
+policy_registry = PolicyRegistry(db_path=BASE_DIR / "data" / "policy_registry.db")
+adaptive_controller = AdaptivePolicyController(
+    feedback_service=feedback_service,
+    policy_registry=policy_registry,
+)
 workflow_graph = RealEstateWorkflowGraph(
     checkpointer=DurableCheckpointer(BASE_DIR / "data" / "checkpoints"),
     approval_manager=ApprovalManager(storage_path=BASE_DIR / "data" / "checkpoints" / "approvals.json"),
     feedback_service=feedback_service,
+    adaptive_controller=adaptive_controller,
 )
 concurrency_limiter = UserConcurrencyLimiter(max_concurrent_per_user=4)
 MAX_REQUESTS_PER_MINUTE = 30
@@ -461,6 +469,69 @@ def get_learning_dataset():
         "summary": feedback_service.summary(tenant_id=tenant_scope),
         "dataset": dataset,
     }), 200
+
+
+@app.route("/api/policies/<domain>/status", methods=["GET"])
+def get_policy_status(domain: str):
+    try:
+        _user_id, role = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    if role not in ("admin", "approver"):
+        return jsonify({"error": "Forbidden: admin or approver role required."}), 403
+    active = policy_registry.get_active_policy(domain)
+    drift = adaptive_controller.monitor_policy_drift(domain=domain)
+    return jsonify({
+        "domain": domain,
+        "active_policy": active.model_dump() if active else None,
+        "drift_report": drift.model_dump(),
+    }), 200
+
+
+@app.route("/api/policies/<domain>/promote", methods=["POST"])
+def promote_policy(domain: str):
+    try:
+        user_id, role = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    if role not in ("admin", "approver"):
+        return jsonify({"error": "Forbidden: admin or approver role required."}), 403
+    payload = request.get_json(silent=True) or {}
+    version = str(payload.get("version") or "").strip()
+    if not version:
+        return jsonify({"error": "version is required."}), 400
+    try:
+        policy_registry.approve_policy(domain=domain, version=version, approved_by=user_id, approver_role=role)
+        active = policy_registry.activate_policy(domain=domain, version=version, actor=user_id)
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"status": "active", "policy": active.model_dump()}), 200
+
+
+@app.route("/api/policies/<domain>/rollback", methods=["POST"])
+def rollback_policy(domain: str):
+    try:
+        user_id, role = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    if role not in ("admin", "approver"):
+        return jsonify({"error": "Forbidden: admin or approver role required."}), 403
+    payload = request.get_json(silent=True) or {}
+    target_version = str(payload.get("target_version") or "").strip()
+    reason = str(payload.get("reason") or "")[:300]
+    if not target_version:
+        return jsonify({"error": "target_version is required."}), 400
+    try:
+        restored = policy_registry.rollback_policy(domain=domain, target_version=target_version, actor=user_id, reason=reason)
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify({"status": "rolled_back_to", "policy": restored.model_dump()}), 200
 
 
 if __name__ == "__main__":

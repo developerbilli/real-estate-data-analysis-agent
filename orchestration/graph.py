@@ -35,10 +35,12 @@ class RealEstateWorkflowGraph:
         checkpointer: DurableCheckpointer,
         approval_manager: ApprovalManager,
         feedback_service: Optional[Any] = None,
+        adaptive_controller: Optional[Any] = None,
     ) -> None:
         self.checkpointer = checkpointer
         self.approval_manager = approval_manager
         self.feedback_service = feedback_service
+        self.adaptive_controller = adaptive_controller
         self.tracer = WorkflowTracer()
         self.loader = DatasetLoader()
         self.profiler = SchemaProfiler()
@@ -57,6 +59,7 @@ class RealEstateWorkflowGraph:
         require_final_approval: bool = False,
         requested_by: str = "agent",
         dataset_version: int = 1,
+        business_objective: Optional[str] = None,
     ) -> AgentState:
         # Idempotency: if already completed, return persisted state without re-running
         existing = self.checkpointer.load(state.task_id)
@@ -169,6 +172,19 @@ class RealEstateWorkflowGraph:
             insights = self.insight_agent.generate_insights(metrics=metrics_map, risks=state.risks, use_llm=False)
             state.insights = [i.model_dump() for i in insights]
             recs = self.rec_engine.generate_recommendations(insights)
+            resolved_objective = business_objective or str((state.analysis_plan or {}).get("intent") or "general_analysis")
+            if self.adaptive_controller is not None:
+                recs = self.adaptive_controller.personalize_recommendations(
+                    recommendations=recs,
+                    business_objective=resolved_objective,
+                    tenant_id=requested_by,
+                )
+                state.policy_metadata = self.adaptive_controller.choose_strategy(
+                    domain="data_cleaning",
+                    context_key=resolved_objective,
+                    candidates=["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"],
+                    tenant_id=requested_by,
+                )
             state.recommendations = recs
             avail_val = (metrics_map.get("available_units") or {}).get("value")
             sold_val = (metrics_map.get("sold_units") or {}).get("value")
@@ -215,16 +231,22 @@ class RealEstateWorkflowGraph:
                         .get("data_quality", {})
                         .get("completeness_pct", 0.0)
                     )
+                    pm = state.policy_metadata or {}
                     self.feedback_service.record_decision(
                         decision_id=dec_id,
                         dataset_version=state.dataset_version,
-                        business_objective=str((state.analysis_plan or {}).get("intent") or "general_analysis"),
+                        business_objective=business_objective or str((state.analysis_plan or {}).get("intent") or "general_analysis"),
                         domain="data_cleaning",
-                        context={"query": state.user_query, "dataset_ids": state.dataset_ids},
-                        selected_action={"cleaning_strategy": "contract_validation_and_quarantine"},
-                        available_actions=["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"],
-                        propensity=1.0,
+                        context={
+                            "query": state.user_query,
+                            "dataset_ids": state.dataset_ids,
+                            "context_key": pm.get("context_key") or business_objective or str((state.analysis_plan or {}).get("intent") or "general_analysis"),
+                        },
+                        selected_action={"cleaning_strategy": pm.get("selected_action") or "contract_validation_and_quarantine"},
+                        available_actions=pm.get("available_actions") or ["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"],
+                        propensity=pm.get("propensity", 1.0),
                         tenant_id=requested_by,
+                        policy_version=pm.get("policy_version"),
                     )
                     self.feedback_service.record_verification_outcome(
                         decision_id=dec_id,

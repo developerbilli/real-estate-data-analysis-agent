@@ -19,6 +19,7 @@ class AgentState(BaseModel):
     insights: List[Dict[str, Any]] = Field(default_factory=list)
     recommendations: List[Dict[str, Any]] = Field(default_factory=list)
     forecast_summary: Optional[Dict[str, Any]] = None
+    policy_metadata: Optional[Dict[str, Any]] = None
     verification_result: Optional[Dict[str, Any]] = None
     correction_history: List[Dict[str, Any]] = Field(default_factory=list)
     completed_steps: List[str] = Field(default_factory=list)
