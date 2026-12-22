@@ -494,6 +494,31 @@ class PolicyRegistry:
             ).fetchone()
         return CandidatePolicy.model_validate_json(row[0]) if row else None
 
+    def get_previous_approved_version(
+        self, domain: str, exclude_version: Optional[str] = None
+    ) -> Optional[str]:
+        """Return the most recently updated approved/rolled_back version for safe rollback."""
+        with self._lock, sqlite3.connect(self.db_path) as conn:
+            if exclude_version is not None:
+                row = conn.execute(
+                    """
+                    SELECT version FROM policy_versions
+                    WHERE domain = ? AND status IN ('approved', 'rolled_back') AND version != ?
+                    ORDER BY updated_at DESC LIMIT 1
+                    """,
+                    (domain, exclude_version),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT version FROM policy_versions
+                    WHERE domain = ? AND status IN ('approved', 'rolled_back')
+                    ORDER BY updated_at DESC LIMIT 1
+                    """,
+                    (domain,),
+                ).fetchone()
+        return str(row[0]) if row else None
+
     def approve_policy(
         self,
         domain: str,

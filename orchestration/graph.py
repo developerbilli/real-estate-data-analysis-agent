@@ -315,6 +315,20 @@ class RealEstateWorkflowGraph:
                         failed_layers=list(vr.get("failed_layers") or []),
                         hard_constraint_violated=not bool(vr.get("passed", False)),
                     )
+                    if self.adaptive_controller is not None:
+                        if getattr(self.adaptive_controller, "mode", "shadow") == "active":
+                            drift_out = self.adaptive_controller.promote_or_rollback_on_drift(
+                                domain="data_cleaning",
+                                actor="workflow_drift_monitor",
+                            )
+                        else:
+                            drift_out = {
+                                "drift_report": self.adaptive_controller.monitor_policy_drift(domain="data_cleaning").model_dump(),
+                                "rolled_back": False,
+                            }
+                        if state.policy_metadata is None:
+                            state.policy_metadata = {}
+                        state.policy_metadata["drift_check"] = drift_out
             self.checkpointer.save(state)
 
         next_node = route_after_verification(state)

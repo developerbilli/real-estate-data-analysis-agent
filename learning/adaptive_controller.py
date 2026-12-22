@@ -1,6 +1,7 @@
 """Phase 18: Adaptive Real Estate Intelligence Controller (Policy Integration, Personalization, Drift & Rollback)."""
 
-from statistics import mean
+import math
+from statistics import mean, stdev
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
@@ -13,10 +14,16 @@ class DriftReport(BaseModel):
     domain: str
     active_policy_version: Optional[str] = None
     sample_count: int = 0
+    min_window_samples: int = 5
     baseline_mean_reward: float
+    baseline_source: str = "explicit"
     recent_mean_reward: Optional[float] = None
+    recent_std: Optional[float] = None
+    recent_sem: Optional[float] = None
+    recent_ci95_upper: Optional[float] = None
     reward_drop: float = 0.0
     recent_safety_violation_rate: float = 0.0
+    confidence_confirmed: bool = False
     drift_detected: bool = False
     recommended_action: str = "keep"  # keep | investigate | rollback
     reasons: List[str] = Field(default_factory=list)
@@ -116,21 +123,42 @@ class AdaptivePolicyController:
             tenant_id=tenant_id,
         )
 
+    def _resolve_baseline(
+        self,
+        domain: str,
+        active_version: Optional[str],
+        explicit_baseline: Optional[float],
+    ) -> tuple:
+        if explicit_baseline is not None:
+            return float(explicit_baseline), "explicit"
+        if active_version is not None:
+            entry = self.policy_registry.get_version(domain, active_version)
+            ev = entry["evaluation"] if entry else None
+            if ev is not None:
+                if ev.snips_candidate is not None and ev.sample_count > 0:
+                    return float(ev.snips_candidate), f"policy_eval:{active_version}:snips"
+                if ev.dm_candidate is not None and ev.sample_count > 0:
+                    return float(ev.dm_candidate), f"policy_eval:{active_version}:dm"
+        return 0.5, "fallback_default_0.5"
+
     def monitor_policy_drift(
         self,
         domain: str,
-        baseline_mean_reward: float = 0.5,
+        baseline_mean_reward: Optional[float] = None,
         drop_threshold: float = 0.2,
         safety_threshold: float = 0.05,
         window_size: int = 20,
-        min_window_samples: int = 3,
+        min_window_samples: int = 5,
     ) -> DriftReport:
-        """Detect reward degradation and safety-violation spikes scoped strictly to the active policy version."""
+        """Detect statistically supported reward degradation and safety-violation spikes for the active policy."""
         active = self.policy_registry.get_active_policy(domain)
+        active_version = active.version if active else None
+        resolved_baseline, baseline_source = self._resolve_baseline(domain, active_version, baseline_mean_reward)
+
         ds = build_historical_decision_dataset(self.feedback_service.store, domain=domain)
         scoped = (
-            [d for d in ds.decisions if d.policy_version == active.version]
-            if active is not None
+            [d for d in ds.decisions if d.policy_version == active_version]
+            if active_version is not None
             else ds.decisions
         )
         recent = scoped[-window_size:] if window_size > 0 else scoped
@@ -138,61 +166,98 @@ class AdaptivePolicyController:
         if not recent:
             return DriftReport(
                 domain=domain,
-                active_policy_version=active.version if active else None,
+                active_policy_version=active_version,
                 sample_count=0,
-                baseline_mean_reward=baseline_mean_reward,
+                min_window_samples=min_window_samples,
+                baseline_mean_reward=resolved_baseline,
+                baseline_source=baseline_source,
                 recent_mean_reward=None,
                 reasons=["No logged decisions for active policy version in window yet."],
             )
 
-        recent_mean = round(mean(d.reward for d in recent), 4)
-        reward_drop = round(baseline_mean_reward - recent_mean, 4)
+        rewards = [d.reward for d in recent]
+        recent_mean = round(mean(rewards), 4)
+        recent_std = round(stdev(rewards), 4) if len(rewards) >= 2 else 0.0
+        recent_sem = round(recent_std / math.sqrt(len(rewards)), 4) if len(rewards) >= 2 else 0.0
+        ci95_upper = round(recent_mean + 1.96 * recent_sem, 4)
+        reward_drop = round(resolved_baseline - recent_mean, 4)
         viol_count = sum(1 for d in recent if d.hard_constraint_violated)
         viol_rate = round(viol_count / len(recent), 4)
 
         if len(recent) < min_window_samples:
             return DriftReport(
                 domain=domain,
-                active_policy_version=active.version if active else None,
+                active_policy_version=active_version,
                 sample_count=len(recent),
-                baseline_mean_reward=baseline_mean_reward,
+                min_window_samples=min_window_samples,
+                baseline_mean_reward=resolved_baseline,
+                baseline_source=baseline_source,
                 recent_mean_reward=recent_mean,
+                recent_std=recent_std,
+                recent_sem=recent_sem,
+                recent_ci95_upper=ci95_upper,
                 reward_drop=reward_drop,
                 recent_safety_violation_rate=viol_rate,
+                confidence_confirmed=False,
                 drift_detected=False,
                 recommended_action="keep",
-                reasons=[f"Insufficient sample count ({len(recent)} < min_window_samples={min_window_samples}) to trigger drift action."],
+                reasons=[
+                    f"Insufficient sample count ({len(recent)} < min_window_samples={min_window_samples}) to trigger drift action."
+                ],
             )
 
         reasons: List[str] = []
         action = "keep"
         drift_detected = False
+        confidence_confirmed = False
 
-        if viol_rate >= safety_threshold and viol_count > 0:
+        if viol_rate >= safety_threshold and viol_count >= 2:
             drift_detected = True
+            confidence_confirmed = True
             action = "rollback"
             reasons.append(
                 f"Safety drift: violation rate {viol_rate:.2%} ({viol_count}/{len(recent)}) >= threshold {safety_threshold:.2%}."
             )
+        elif viol_count == 1 and viol_rate >= safety_threshold:
+            drift_detected = True
+            action = "investigate"
+            reasons.append(
+                f"Single safety violation ({viol_count}/{len(recent)}); awaiting confirmation before automatic rollback."
+            )
 
         if reward_drop >= drop_threshold:
             drift_detected = True
-            if reward_drop >= drop_threshold * 1.5:
+            # Confirm statistical significance using 95% upper confidence bound vs baseline
+            if ci95_upper < resolved_baseline - drop_threshold:
+                confidence_confirmed = True
                 action = "rollback"
-            elif action != "rollback":
-                action = "investigate"
-            reasons.append(
-                f"Reward drift: recent mean reward {recent_mean} dropped {reward_drop} below baseline {baseline_mean_reward}."
-            )
+                reasons.append(
+                    f"Confirmed reward drift: 95% CI upper ({ci95_upper}) < baseline - threshold ({round(resolved_baseline - drop_threshold, 4)})."
+                )
+            else:
+                if action != "rollback":
+                    action = "investigate"
+                reasons.append(
+                    f"Unconfirmed reward drop ({reward_drop}): 95% CI upper ({ci95_upper}) overlaps acceptable range."
+                )
+
+        if baseline_source == "fallback_default_0.5":
+            reasons.append("Note: No policy-specific evaluation baseline found; using fallback 0.5.")
 
         return DriftReport(
             domain=domain,
-            active_policy_version=active.version if active else None,
+            active_policy_version=active_version,
             sample_count=len(recent),
-            baseline_mean_reward=baseline_mean_reward,
+            min_window_samples=min_window_samples,
+            baseline_mean_reward=resolved_baseline,
+            baseline_source=baseline_source,
             recent_mean_reward=recent_mean,
+            recent_std=recent_std,
+            recent_sem=recent_sem,
+            recent_ci95_upper=ci95_upper,
             reward_drop=reward_drop,
             recent_safety_violation_rate=viol_rate,
+            confidence_confirmed=confidence_confirmed,
             drift_detected=drift_detected,
             recommended_action=action,
             reasons=reasons,
@@ -201,15 +266,15 @@ class AdaptivePolicyController:
     def promote_or_rollback_on_drift(
         self,
         domain: str,
-        fallback_version: str,
-        actor: str,
-        baseline_mean_reward: float = 0.5,
+        fallback_version: Optional[str] = None,
+        actor: str = "drift_monitor",
+        baseline_mean_reward: Optional[float] = None,
         drop_threshold: float = 0.2,
         safety_threshold: float = 0.05,
         window_size: int = 20,
-        min_window_samples: int = 3,
+        min_window_samples: int = 5,
     ) -> Dict[str, Any]:
-        """Monitor drift and automatically roll back to fallback_version when rollback is triggered."""
+        """Monitor drift and automatically roll back to fallback_version (or previous approved) when confirmed."""
         report = self.monitor_policy_drift(
             domain=domain,
             baseline_mean_reward=baseline_mean_reward,
@@ -220,11 +285,16 @@ class AdaptivePolicyController:
         )
         rolled_back = False
         active_version = report.active_policy_version
-        if report.recommended_action == "rollback" and active_version != fallback_version:
+        target = fallback_version or (
+            self.policy_registry.get_previous_approved_version(domain, exclude_version=active_version)
+            if active_version is not None
+            else None
+        )
+        if report.recommended_action == "rollback" and report.confidence_confirmed and target and active_version != target:
             reason = "; ".join(report.reasons) or "Policy drift threshold exceeded"
             restored = self.policy_registry.rollback_policy(
                 domain=domain,
-                target_version=fallback_version,
+                target_version=target,
                 actor=actor,
                 reason=reason,
             )
@@ -233,6 +303,6 @@ class AdaptivePolicyController:
         return {
             "drift_report": report.model_dump(),
             "rolled_back": rolled_back,
+            "fallback_target": target,
             "active_policy_version": active_version,
         }
-

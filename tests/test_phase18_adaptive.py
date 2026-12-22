@@ -216,3 +216,65 @@ def test_phase18_policy_governance_api_isolated(tmp_path: Path, monkeypatch):
     assert res_rb.status_code == 200
     assert res_rb.get_json()["policy"]["version"] == "v1"
 
+
+
+def test_policy_specific_baseline_min_samples_ci_and_check_drift_endpoint(tmp_path: Path, monkeypatch):
+    import sqlite3
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "DATASET_DB_PATH", tmp_path / "datasets.db")
+    svc = FeedbackLearningService(records_db_path=tmp_path / "lr2.db", policy_db_path=tmp_path / "lp2.db")
+    reg = PolicyRegistry(db_path=tmp_path / "reg2.db")
+    ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg, mode="active")
+    monkeypatch.setattr(app_module, "feedback_service", svc)
+    monkeypatch.setattr(app_module, "policy_registry", reg)
+    monkeypatch.setattr(app_module, "adaptive_controller", ctrl)
+    app_module._init_dataset_db()
+    app_module._ensure_security_tables()
+
+    # Seed approved v1 and v2 with policy-specific evaluation baseline (snips > 0.5)
+    for i in range(4):
+        db = svc.record_decision(decision_id=f"cb_{i}", dataset_version=1, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "drop"}, available_actions=["drop", "keep"], propensity=0.5)
+        svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+        dg = svc.record_decision(decision_id=f"cg_{i}", dataset_version=1, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=0.5)
+        svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
+        svc.record_recommendation_feedback(dg.decision_id, accepted=True, submitted_by="u", tenant_id="default")
+    ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    base = CandidatePolicy(version="v0", domain="data_cleaning", default_action="drop")
+    v1 = CandidatePolicy(version="v1", domain="data_cleaning", default_action="keep")
+    v2 = CandidatePolicy(version="v2", domain="data_cleaning", default_action="keep")
+    reg.register_candidate(v1, evaluate_policy_offline(v1, base, ds.decisions), actor="trainer")
+    reg.approve_policy("data_cleaning", "v1", approved_by="admin1", approver_role="admin")
+    reg.activate_policy("data_cleaning", "v1", actor="admin1")
+    reg.register_candidate(v2, evaluate_policy_offline(v2, base, ds.decisions), actor="trainer")
+    reg.approve_policy("data_cleaning", "v2", approved_by="admin1", approver_role="admin")
+    reg.activate_policy("data_cleaning", "v2", actor="admin1")
+
+    # 3 failures < min_window_samples=5 must NOT roll back
+    for i in range(3):
+        dd = svc.record_decision(decision_id=f"small_{i}", dataset_version=2, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=1.0, policy_version="v2")
+        svc.record_verification_outcome(dd.decision_id, passed=False, data_quality_score=0.1, hard_constraint_violated=True)
+    rep_small = ctrl.monitor_policy_drift("data_cleaning", min_window_samples=5)
+    assert rep_small.baseline_source == "policy_eval:v2:snips"
+    assert rep_small.confidence_confirmed is False
+    assert rep_small.recommended_action == "keep"
+
+    # Add 2 more failures -> 5/5 >= min_window_samples=5 -> confirmed rollback via /check-drift endpoint
+    for i in range(2):
+        dd = svc.record_decision(decision_id=f"confirm_{i}", dataset_version=2, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=1.0, policy_version="v2")
+        svc.record_verification_outcome(dd.decision_id, passed=False, data_quality_score=0.1, hard_constraint_violated=True)
+
+    client = app_module.app.test_client()
+    client.post("/api/auth/register", json={"user_id": "drift_admin", "password": "Password12345"})
+    with sqlite3.connect(tmp_path / "datasets.db") as conn:
+        conn.execute("UPDATE users SET role = 'admin' WHERE user_id = 'drift_admin'")
+        conn.commit()
+    hdr = {"Authorization": f"Bearer {client.post('/api/auth/login', json={'user_id': 'drift_admin', 'password': 'Password12345'}).get_json()['access_token']}"}
+    res = client.post("/api/policies/data_cleaning/check-drift", headers=hdr, json={"min_window_samples": 5})
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["drift_report"]["confidence_confirmed"] is True
+    assert body["drift_report"]["baseline_source"] == "policy_eval:v2:snips"
+    assert body["rolled_back"] is True
+    assert body["active_policy_version"] == "v1"
+    assert reg.get_active_policy("data_cleaning").version == "v1"

@@ -535,5 +535,28 @@ def rollback_policy(domain: str):
     return jsonify({"status": "rolled_back_to", "policy": restored.model_dump()}), 200
 
 
+@app.route("/api/policies/<domain>/check-drift", methods=["POST"])
+def check_policy_drift_and_recover(domain: str):
+    try:
+        user_id, role = _require_authenticated_user()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 401
+    if role not in ("admin", "approver"):
+        return jsonify({"error": "Forbidden: admin or approver role required."}), 403
+    payload = request.get_json(silent=True) or {}
+    fallback_version = str(payload.get("fallback_version") or "").strip() or None
+    min_window_samples = int(payload.get("min_window_samples", 5))
+    try:
+        result = adaptive_controller.promote_or_rollback_on_drift(
+            domain=domain,
+            fallback_version=fallback_version,
+            actor=user_id,
+            min_window_samples=max(1, min_window_samples),
+        )
+    except (KeyError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    return jsonify(result), 200
+
+
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=5050, debug=False)
