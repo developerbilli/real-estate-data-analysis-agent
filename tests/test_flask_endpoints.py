@@ -161,3 +161,22 @@ def test_logout_revokes_jwt_token():
     # Same token is rejected with 401 after logout
     res_after = client.post("/api/analyze", headers=headers, json={"question": "How many units?"})
     assert res_after.status_code == 401
+
+
+def test_separation_of_duties_http_endpoint():
+    client = app.test_client()
+    client.post("/api/auth/register", json={"user_id": "sod_admin", "password": "SodPassword123"})
+    with sqlite3.connect(DATASET_DB_PATH) as conn:
+        conn.execute("UPDATE users SET role = 'admin' WHERE user_id = 'sod_admin'")
+        conn.commit()
+    token = client.post("/api/auth/login", json={"user_id": "sod_admin", "password": "SodPassword123"}).get_json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    res_an = client.post("/api/analyze", headers=headers, json={"question": "Check inventory"})
+    assert res_an.status_code == 200
+    app_id = res_an.get_json()["pending_approval_id"]
+    assert app_id
+
+    # Same user who requested the analysis cannot approve their own request
+    res_dec = client.post(f"/api/approvals/{app_id}/decide", headers=headers, json={"decision": "approved"})
+    assert res_dec.status_code == 403

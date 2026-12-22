@@ -6,6 +6,8 @@ from typing import Optional
 
 from pydantic import ValidationError
 
+from data_prep.eda_engine import run_automated_eda
+from data_prep.feature_registry import engineer_features
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import requires_approval
 from hitl.human_review import pause_for_human_review
@@ -112,7 +114,8 @@ class RealEstateWorkflowGraph:
                     state.execution_status = "blocked"
                     self.checkpointer.save(state)
                     return state
-                rows = validated_rows
+                rows = engineer_features(validated_rows)
+                state.data_profile["eda"] = run_automated_eda(rows)
                 if not rows:
                     state.verification_result = {
                         "passed": False,

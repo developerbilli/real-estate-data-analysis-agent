@@ -165,6 +165,8 @@ class ApprovalManager:
             req = self.get_request(approval_id)
             if not req:
                 raise KeyError(f"ApprovalRequest '{approval_id}' not found.")
+            if decided_by == req.requested_by:
+                raise UnauthorizedActionError("Separation of duties violation: requester cannot approve their own request.")
             cur = self._conn.execute(
                 "UPDATE approvals SET status = ? WHERE approval_id = ? AND status = 'pending'",
                 (decision, approval_id),

@@ -31,6 +31,16 @@ def run_automated_eda(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             "geospatial": {
                 "locality_counts": localities,
             },
+            "bivariate": {
+                "price_vs_area_pairs": sum(1 for r in rows if r.get("price") is not None and r.get("area_sqft") is not None),
+            },
+            "time_series": {
+                "dated_records": sum(1 for r in rows if r.get("transaction_date") or r.get("launch_date")),
+            },
+            "anomaly": {
+                "non_positive_price_count": sum(1 for p in prices if p <= 0),
+                "non_positive_area_count": sum(1 for a in areas if a <= 0),
+            },
         },
     }
 
