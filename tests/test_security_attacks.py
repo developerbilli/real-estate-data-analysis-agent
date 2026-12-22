@@ -91,3 +91,15 @@ def test_decide_with_verified_jwt_token():
     assert req.status == "approved"
     assert mgr.get_audit_log()[-1].decided_by == "alice"
 
+
+def test_jwt_secret_required_at_startup(monkeypatch):
+    from hitl.auth import get_jwt_secret
+
+    monkeypatch.delenv("APP_JWT_SECRET", raising=False)
+    with pytest.raises(RuntimeError, match="APP_JWT_SECRET"):
+        get_jwt_secret()
+
+    monkeypatch.setenv("APP_JWT_SECRET", "too-short")
+    with pytest.raises(RuntimeError, match="APP_JWT_SECRET"):
+        get_jwt_secret()
+

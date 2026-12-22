@@ -18,8 +18,16 @@ def _b64url_decode(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + pad)
 
 
+MIN_JWT_SECRET_LEN = 32
+
+
 def get_jwt_secret() -> str:
-    return os.getenv("APP_JWT_SECRET", "dev-secret-change-in-prod")
+    secret = os.getenv("APP_JWT_SECRET", "")
+    if len(secret) < MIN_JWT_SECRET_LEN:
+        raise RuntimeError(
+            f"APP_JWT_SECRET must be set and at least {MIN_JWT_SECRET_LEN} characters long."
+        )
+    return secret
 
 
 def create_jwt_token(user_id: str, role: str = "analyst", expires_in_sec: int = 3600, secret: str = "") -> str:
@@ -51,3 +59,4 @@ def verify_jwt_token(token: str, secret: str = "") -> Tuple[str, str]:
     if not user_id:
         raise ValueError("JWT missing 'sub' claim.")
     return user_id, role
+

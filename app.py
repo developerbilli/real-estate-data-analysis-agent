@@ -9,7 +9,7 @@ from werkzeug.utils import secure_filename
 
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import UnauthorizedActionError
-from hitl.auth import verify_jwt_token
+from hitl.auth import get_jwt_secret, verify_jwt_token
 from hitl.security import authorize_action, safe_upload_path
 from orchestration.checkpointing import DurableCheckpointer
 from orchestration.graph import RealEstateWorkflowGraph
@@ -17,6 +17,7 @@ from orchestration.state import AgentState
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB request-size limit
+get_jwt_secret()  # Fail startup if APP_JWT_SECRET is missing or too short
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DATASET = BASE_DIR / "data" / "real_estate_inventory.csv"
