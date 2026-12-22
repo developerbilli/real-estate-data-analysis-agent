@@ -141,3 +141,23 @@ def test_app_managed_register_and_login():
     )
     r_get_dave = client.get(f"/api/approvals/{app_id}", headers={"Authorization": f"Bearer {dave_token}"})
     assert r_get_dave.status_code == 403
+
+
+def test_logout_revokes_jwt_token():
+    client = app.test_client()
+    client.post("/api/auth/register", json={"user_id": "logout_user", "password": "LogoutPass123"})
+    res_login = client.post("/api/auth/login", json={"user_id": "logout_user", "password": "LogoutPass123"})
+    token = res_login.get_json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Token works before logout
+    res_before = client.post("/api/analyze", headers=headers, json={"question": "How many units?"})
+    assert res_before.status_code == 200
+
+    # Logout revokes token
+    res_out = client.post("/api/auth/logout", headers=headers)
+    assert res_out.status_code == 200
+
+    # Same token is rejected with 401 after logout
+    res_after = client.post("/api/analyze", headers=headers, json={"question": "How many units?"})
+    assert res_after.status_code == 401

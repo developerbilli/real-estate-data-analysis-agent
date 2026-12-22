@@ -53,7 +53,7 @@ class RealEstateWorkflowGraph:
     ) -> AgentState:
         # Idempotency: if already completed, return persisted state without re-running
         existing = self.checkpointer.load(state.task_id)
-        if existing and existing.execution_status == "completed":
+        if existing and existing.execution_status in ("completed", "paused") and existing.dataset_version == dataset_version:
             return existing
 
         state.dataset_version = dataset_version
@@ -245,7 +245,7 @@ class RealEstateWorkflowGraph:
             "final_report_publication",
             state.pending_approval_id,
             dataset_id=state.dataset_ids[0] if state.dataset_ids else None,
-            dataset_version=1,
+            dataset_version=state.dataset_version,
             request_id=state.task_id,
         )
 

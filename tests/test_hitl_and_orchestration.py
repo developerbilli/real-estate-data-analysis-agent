@@ -86,3 +86,38 @@ def test_approval_survives_process_restart(tmp_path: Path):
     assert resumed.execution_status == "completed"
     assert resumed.final_report["status"] == "published"
 
+
+
+def test_dataset_version_3_approval_and_paused_idempotency(tmp_path: Path):
+    unit_csv = tmp_path / "units_v3.csv"
+    unit_csv.write_text("unit_id,project_id,availability_status,price,area_sqft\nU1,P1,Available,5000000,1000\n", encoding="utf-8")
+
+    mgr = ApprovalManager(storage_path=tmp_path / "approvals_v3.db")
+    graph = RealEstateWorkflowGraph(checkpointer=DurableCheckpointer(tmp_path / "cp_v3"), approval_manager=mgr)
+
+    paused1 = graph.run(
+        AgentState(task_id="task_v3", dataset_ids=["ds_v3"], user_query="Test"),
+        dataset_path=unit_csv,
+        require_final_approval=True,
+        dataset_version=3,
+        requested_by="alice",
+    )
+    assert paused1.execution_status == "paused"
+    assert paused1.dataset_version == 3
+
+    # Re-submitting while paused returns the same paused state without duplicate approval error
+    paused2 = graph.run(
+        AgentState(task_id="task_v3", dataset_ids=["ds_v3"], user_query="Test"),
+        dataset_path=unit_csv,
+        require_final_approval=True,
+        dataset_version=3,
+        requested_by="alice",
+    )
+    assert paused2.execution_status == "paused"
+    assert paused2.pending_approval_id == paused1.pending_approval_id
+
+    admin_token = create_jwt_token("admin_user", role="admin")
+    mgr.decide(paused1.pending_approval_id, "approved", auth_token=admin_token)
+    completed = graph.resume("task_v3")
+    assert completed.execution_status == "completed"
+    assert completed.final_report["status"] == "published"

@@ -1,6 +1,7 @@
 """Minimal Flask web app with server-side dataset_id resolution and ownership checks."""
 
 import hashlib
+import json
 import sqlite3
 import time
 import uuid
