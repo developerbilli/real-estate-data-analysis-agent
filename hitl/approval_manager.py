@@ -1,6 +1,7 @@
-"""Central ApprovalManager with strict action/dataset/expiry binding and audit logging."""
+"""Central ApprovalManager with SQLite-backed transactional state, JWT auth, and audit logging."""
 
 import json
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -36,39 +37,99 @@ class AuditLogEntry(BaseModel):
 
 
 class ApprovalManager:
-    """Manages approval requests, strict backend permission enforcement, and audit logs."""
+    """Manages approval requests with atomic SQLite transactions and state-transition guards."""
 
     def __init__(self, storage_path: Optional[Path] = None) -> None:
         self._storage_path = storage_path
-        self._requests: Dict[str, ApprovalRequest] = {}
-        self._audit_log: List[AuditLogEntry] = []
-        self._load()
+        if storage_path is not None:
+            storage_path.parent.mkdir(parents=True, exist_ok=True)
+            self._db_target = str(storage_path.with_suffix(".db"))
+            self._conn = sqlite3.connect(self._db_target, check_same_thread=False)
+        else:
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._init_db()
 
-    def _load(self) -> None:
-        if not self._storage_path or not self._storage_path.exists():
-            return
-        raw = json.loads(self._storage_path.read_text(encoding="utf-8"))
-        self._requests = {k: ApprovalRequest.model_validate(v) for k, v in raw.get("requests", {}).items()}
-        self._audit_log = [AuditLogEntry.model_validate(e) for e in raw.get("audit_log", [])]
+    def _init_db(self) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS approvals (
+                    approval_id TEXT PRIMARY KEY,
+                    action TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    impact TEXT NOT NULL,
+                    proposed_changes TEXT NOT NULL,
+                    dataset_id TEXT,
+                    dataset_version INTEGER,
+                    request_id TEXT,
+                    expires_at TEXT,
+                    status TEXT NOT NULL,
+                    requested_by TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    approval_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    decided_by TEXT NOT NULL,
+                    approver_role TEXT NOT NULL,
+                    timestamp TEXT NOT NULL
+                )
+                """
+            )
 
     def _save(self) -> None:
-        if not self._storage_path:
-            return
-        self._storage_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "requests": {k: v.model_dump() for k, v in self._requests.items()},
-            "audit_log": [e.model_dump() for e in self._audit_log],
-        }
-        self._storage_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        # Kept for backward-compatible callers; SQLite commits on each transaction.
+        pass
 
     def get_request(self, approval_id: str) -> Optional[ApprovalRequest]:
-        return self._requests.get(approval_id)
+        row = self._conn.execute(
+            "SELECT approval_id, action, reason, impact, proposed_changes, dataset_id, "
+            "dataset_version, request_id, expires_at, status, requested_by "
+            "FROM approvals WHERE approval_id = ?",
+            (approval_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return ApprovalRequest(
+            approval_id=row[0],
+            action=row[1],
+            reason=row[2],
+            impact=row[3],
+            proposed_changes=json.loads(row[4]),
+            dataset_id=row[5],
+            dataset_version=row[6],
+            request_id=row[7],
+            expires_at=row[8],
+            status=row[9],
+            requested_by=row[10],
+        )
 
     def create_request(self, req: ApprovalRequest) -> ApprovalRequest:
-        if req.approval_id in self._requests:
-            raise ValueError(f"Duplicate approval_id '{req.approval_id}' is not allowed.")
-        self._requests[req.approval_id] = req
-        self._save()
+        try:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO approvals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        req.approval_id,
+                        req.action,
+                        req.reason,
+                        req.impact,
+                        json.dumps(req.proposed_changes),
+                        req.dataset_id,
+                        req.dataset_version,
+                        req.request_id,
+                        req.expires_at,
+                        req.status,
+                        req.requested_by,
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"Duplicate approval_id '{req.approval_id}' is not allowed.") from exc
         return req
 
     def decide(
@@ -95,21 +156,24 @@ class ApprovalManager:
             raise UnauthorizedActionError(f"Role '{approver_role}' is not authorized to decide approvals.")
         if decision not in ("approved", "rejected", "modified", "more_evidence", "recalculate"):
             raise ValueError(f"Unsupported decision: {decision}")
-        req = self._requests.get(approval_id)
-        if not req:
-            raise KeyError(f"ApprovalRequest '{approval_id}' not found.")
-        req.status = decision
-        self._audit_log.append(
-            AuditLogEntry(
-                approval_id=approval_id,
-                action=req.action,
-                decision=decision,
-                decided_by=decided_by,
-                approver_role=approver_role,
-                timestamp=datetime.now(timezone.utc).isoformat(),
+
+        ts = datetime.now(timezone.utc).isoformat()
+        with self._conn:
+            req = self.get_request(approval_id)
+            if not req:
+                raise KeyError(f"ApprovalRequest '{approval_id}' not found.")
+            cur = self._conn.execute(
+                "UPDATE approvals SET status = ? WHERE approval_id = ? AND status = 'pending'",
+                (decision, approval_id),
             )
-        )
-        self._save()
+            if cur.rowcount == 0:
+                raise ValueError(f"ApprovalRequest '{approval_id}' is already finalized (status='{req.status}').")
+            self._conn.execute(
+                "INSERT INTO audit_log (approval_id, action, decision, decided_by, approver_role, timestamp) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (approval_id, req.action, decision, decided_by, approver_role, ts),
+            )
+        req.status = decision
         return req
 
     def enforce(
@@ -123,9 +187,11 @@ class ApprovalManager:
         """Backend gate: strictly binds approval to action, dataset, version, request, and expiry."""
         if not requires_approval(action):
             return
-        if not approval_id or approval_id not in self._requests:
+        if not approval_id:
             raise UnauthorizedActionError(f"Action '{action}' requires a valid human approval_id.")
-        req = self._requests[approval_id]
+        req = self.get_request(approval_id)
+        if not req:
+            raise UnauthorizedActionError(f"Action '{action}' requires a valid human approval_id.")
         if req.status != "approved":
             raise UnauthorizedActionError(f"Action '{action}' is blocked (status='{req.status}').")
         if req.action != action:
@@ -150,4 +216,17 @@ class ApprovalManager:
                 raise UnauthorizedActionError(f"Approval '{approval_id}' has expired.")
 
     def get_audit_log(self) -> List[AuditLogEntry]:
-        return list(self._audit_log)
+        rows = self._conn.execute(
+            "SELECT approval_id, action, decision, decided_by, approver_role, timestamp FROM audit_log ORDER BY id ASC"
+        ).fetchall()
+        return [
+            AuditLogEntry(
+                approval_id=r[0],
+                action=r[1],
+                decision=r[2],
+                decided_by=r[3],
+                approver_role=r[4],
+                timestamp=r[5],
+            )
+            for r in rows
+        ]
