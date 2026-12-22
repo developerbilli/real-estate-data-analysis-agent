@@ -4,7 +4,6 @@ from pathlib import Path
 from flask import Flask, jsonify, render_template, request
 from werkzeug.utils import secure_filename
 
-from agents.orchestrator import RealEstateOrchestrator
 from hitl.approval_manager import ApprovalManager
 from orchestration.checkpointing import DurableCheckpointer
 from orchestration.graph import RealEstateWorkflowGraph
@@ -17,7 +16,6 @@ DEFAULT_DATASET = BASE_DIR / "data" / "real_estate_inventory.csv"
 UPLOAD_DIR = BASE_DIR / "data" / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-orchestrator = RealEstateOrchestrator()
 workflow_graph = RealEstateWorkflowGraph(
     checkpointer=DurableCheckpointer(BASE_DIR / "data" / "checkpoints"),
     approval_manager=ApprovalManager(),
@@ -66,30 +64,23 @@ def analyze():
     if not dataset_path.exists():
         return jsonify({"error": "Dataset file not found."}), 404
 
-    report = orchestrator.answer_question(dataset_path, question)
     wf_state = workflow_graph.run(
-        AgentState(task_id=f"web_{abs(hash(question))}", dataset_ids=[dataset_path.name], user_query=question),
+        AgentState(task_id=f"web_{abs(hash((str(dataset_path), question)))}", dataset_ids=[dataset_path.name], user_query=question),
         dataset_path=dataset_path,
     )
+    vr = wf_state.verification_result or {"passed": False, "failed_layers": [], "issues": []}
     return jsonify({
-        "question": report.question,
-        "plan": report.plan,
+        "question": wf_state.user_query,
+        "plan": wf_state.completed_steps,
         "workflow_status": wf_state.execution_status,
-        "insights": report.insights,
-        "risks": report.risks,
-        "recommendations": report.recommendations,
-        "human_review_items": [
-            {
-                "anomaly_type": h.anomaly_type,
-                "description": h.description,
-                "suggested_action": h.suggested_action,
-            }
-            for h in report.human_review_items
-        ],
+        "insights": [i.get("summary", "") for i in wf_state.insights],
+        "risks": [r.get("risk_name", "") for r in wf_state.risks],
+        "recommendations": [],
+        "human_review_items": [],
         "verification": {
-            "passed": report.verification.passed,
-            "checks_run": report.verification.checks_run,
-            "discrepancies": report.verification.discrepancies,
+            "passed": vr.get("passed", False),
+            "checks_run": wf_state.completed_steps,
+            "discrepancies": vr.get("issues", []),
         },
         "is_simulated": dataset_path == DEFAULT_DATASET,
         "dataset_name": dataset_path.name,
