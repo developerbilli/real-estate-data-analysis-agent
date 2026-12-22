@@ -7,11 +7,13 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from .feedback_service import FeedbackLearningService
-from .offline_rl import PolicyRegistry, build_historical_decision_dataset
+from .offline_rl import GLOBAL_TENANT_ID, PolicyRegistry, build_historical_decision_dataset
 
 
 class DriftReport(BaseModel):
     domain: str
+    tenant_id: str = GLOBAL_TENANT_ID
+    policy_scope: str = "global"  # tenant | global
     active_policy_version: Optional[str] = None
     sample_count: int = 0
     min_window_samples: int = 5
@@ -57,7 +59,7 @@ class AdaptivePolicyController:
         if not candidates:
             raise ValueError("candidates must be non-empty.")
 
-        active = self.policy_registry.get_active_policy(domain)
+        active, scope, eff_tenant = self.policy_registry.get_effective_policy(domain, tenant_id=tenant_id)
         if active is not None:
             action = active.select_action(context_key)
             if action in candidates:
@@ -65,6 +67,8 @@ class AdaptivePolicyController:
                 learned_choice: Dict[str, Any] = {
                     "domain": domain,
                     "tenant_id": tenant_id,
+                    "policy_tenant_id": eff_tenant,
+                    "policy_scope": scope,
                     "context_key": context_key,
                     "selected_action": action,
                     "propensity": round(max(prob, 1e-6), 4),
@@ -128,11 +132,12 @@ class AdaptivePolicyController:
         domain: str,
         active_version: Optional[str],
         explicit_baseline: Optional[float],
+        tenant_id: Optional[str] = None,
     ) -> tuple:
         if explicit_baseline is not None:
             return float(explicit_baseline), "explicit"
         if active_version is not None:
-            entry = self.policy_registry.get_version(domain, active_version)
+            entry = self.policy_registry.get_version(domain, active_version, tenant_id=tenant_id)
             ev = entry["evaluation"] if entry else None
             if ev is not None:
                 if ev.snips_candidate is not None and ev.sample_count > 0:
@@ -149,13 +154,22 @@ class AdaptivePolicyController:
         safety_threshold: float = 0.05,
         window_size: int = 20,
         min_window_samples: int = 5,
+        tenant_id: Optional[str] = None,
     ) -> DriftReport:
-        """Detect statistically supported reward degradation and safety-violation spikes for the active policy."""
-        active = self.policy_registry.get_active_policy(domain)
+        """Detect drift strictly within the requested tenant scope (or explicitly governed global scope)."""
+        tkey = (tenant_id or "").strip() or GLOBAL_TENANT_ID
+        policy_scope = "global" if tkey == GLOBAL_TENANT_ID else "tenant"
+        active = self.policy_registry.get_active_policy(domain, tenant_id=tkey)
         active_version = active.version if active else None
-        resolved_baseline, baseline_source = self._resolve_baseline(domain, active_version, baseline_mean_reward)
+        resolved_baseline, baseline_source = self._resolve_baseline(
+            domain, active_version, baseline_mean_reward, tenant_id=tkey
+        )
 
-        ds = build_historical_decision_dataset(self.feedback_service.store, domain=domain)
+        # Strictly isolate tenant-specific drift monitoring from other tenants' outcomes
+        ds_tenant_filter = None if tkey == GLOBAL_TENANT_ID else tkey
+        ds = build_historical_decision_dataset(
+            self.feedback_service.store, domain=domain, tenant_id=ds_tenant_filter
+        )
         scoped = (
             [d for d in ds.decisions if d.policy_version == active_version]
             if active_version is not None
@@ -166,6 +180,8 @@ class AdaptivePolicyController:
         if not recent:
             return DriftReport(
                 domain=domain,
+                tenant_id=tkey,
+                policy_scope=policy_scope,
                 active_policy_version=active_version,
                 sample_count=0,
                 min_window_samples=min_window_samples,
@@ -187,6 +203,8 @@ class AdaptivePolicyController:
         if len(recent) < min_window_samples:
             return DriftReport(
                 domain=domain,
+                tenant_id=tkey,
+                policy_scope=policy_scope,
                 active_policy_version=active_version,
                 sample_count=len(recent),
                 min_window_samples=min_window_samples,
@@ -246,6 +264,8 @@ class AdaptivePolicyController:
 
         return DriftReport(
             domain=domain,
+            tenant_id=tkey,
+            policy_scope=policy_scope,
             active_policy_version=active_version,
             sample_count=len(recent),
             min_window_samples=min_window_samples,
@@ -273,8 +293,12 @@ class AdaptivePolicyController:
         safety_threshold: float = 0.05,
         window_size: int = 20,
         min_window_samples: int = 5,
+        tenant_id: Optional[str] = None,
+        approver_role: str = "admin",
+        actor_tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Monitor drift and automatically roll back to fallback_version (or previous approved) when confirmed."""
+        """Monitor drift within tenant/global scope and roll back safely when statistically confirmed."""
+        tkey = (tenant_id or "").strip() or GLOBAL_TENANT_ID
         report = self.monitor_policy_drift(
             domain=domain,
             baseline_mean_reward=baseline_mean_reward,
@@ -282,11 +306,12 @@ class AdaptivePolicyController:
             safety_threshold=safety_threshold,
             window_size=window_size,
             min_window_samples=min_window_samples,
+            tenant_id=tkey,
         )
         rolled_back = False
         active_version = report.active_policy_version
         target = fallback_version or (
-            self.policy_registry.get_previous_approved_version(domain, exclude_version=active_version)
+            self.policy_registry.get_previous_approved_version(domain, exclude_version=active_version, tenant_id=tkey)
             if active_version is not None
             else None
         )
@@ -297,6 +322,9 @@ class AdaptivePolicyController:
                 target_version=target,
                 actor=actor,
                 reason=reason,
+                tenant_id=tkey,
+                approver_role=approver_role,
+                actor_tenant_id=actor_tenant_id,
             )
             rolled_back = True
             active_version = restored.version
@@ -305,4 +333,6 @@ class AdaptivePolicyController:
             "rolled_back": rolled_back,
             "fallback_target": target,
             "active_policy_version": active_version,
+            "tenant_id": tkey,
+            "policy_scope": report.policy_scope,
         }

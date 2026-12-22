@@ -475,15 +475,24 @@ def get_learning_dataset():
 @app.route("/api/policies/<domain>/status", methods=["GET"])
 def get_policy_status(domain: str):
     try:
-        _user_id, role = _require_authenticated_user()
+        user_id, role = _require_authenticated_user()
     except PermissionError as exc:
         return jsonify({"error": str(exc)}), 401
     if role not in ("admin", "approver"):
         return jsonify({"error": "Forbidden: admin or approver role required."}), 403
-    active = policy_registry.get_active_policy(domain)
-    drift = adaptive_controller.monitor_policy_drift(domain=domain)
+    requested_tenant = (request.args.get("tenant_id") or "").strip() or None
+    if role != "admin":
+        if requested_tenant and requested_tenant != user_id:
+            return jsonify({"error": "Forbidden: cannot inspect another tenant's or global policy."}), 403
+        effective_tenant = user_id
+    else:
+        effective_tenant = requested_tenant or "__global__"
+    active = policy_registry.get_active_policy(domain, tenant_id=effective_tenant)
+    drift = adaptive_controller.monitor_policy_drift(domain=domain, tenant_id=effective_tenant)
     return jsonify({
         "domain": domain,
+        "tenant_id": effective_tenant,
+        "policy_scope": "global" if effective_tenant == "__global__" else "tenant",
         "active_policy": active.model_dump() if active else None,
         "drift_report": drift.model_dump(),
     }), 200
@@ -501,16 +510,28 @@ def promote_policy(domain: str):
     version = str(payload.get("version") or "").strip()
     if not version:
         return jsonify({"error": "version is required."}), 400
+    target_tenant = str(payload.get("tenant_id") or "").strip() or (user_id if role != "admin" else "__global__")
     try:
-        policy_registry.approve_policy(domain=domain, version=version, approved_by=user_id, approver_role=role)
-        active = policy_registry.activate_policy(domain=domain, version=version, actor=user_id)
+        policy_registry.approve_policy(
+            domain=domain, version=version, approved_by=user_id, approver_role=role,
+            tenant_id=target_tenant, actor_tenant_id=user_id,
+        )
+        active = policy_registry.activate_policy(
+            domain=domain, version=version, actor=user_id,
+            tenant_id=target_tenant, approver_role=role, actor_tenant_id=user_id,
+        )
     except KeyError as exc:
         return jsonify({"error": str(exc)}), 404
     except PermissionError as exc:
         return jsonify({"error": str(exc)}), 403
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    return jsonify({"status": "active", "policy": active.model_dump()}), 200
+    return jsonify({
+        "status": "active",
+        "tenant_id": target_tenant,
+        "policy_scope": "global" if target_tenant == "__global__" else "tenant",
+        "policy": active.model_dump(),
+    }), 200
 
 
 @app.route("/api/policies/<domain>/rollback", methods=["POST"])
@@ -526,13 +547,24 @@ def rollback_policy(domain: str):
     reason = str(payload.get("reason") or "")[:300]
     if not target_version:
         return jsonify({"error": "target_version is required."}), 400
+    target_tenant = str(payload.get("tenant_id") or "").strip() or (user_id if role != "admin" else "__global__")
     try:
-        restored = policy_registry.rollback_policy(domain=domain, target_version=target_version, actor=user_id, reason=reason)
+        restored = policy_registry.rollback_policy(
+            domain=domain, target_version=target_version, actor=user_id, reason=reason,
+            tenant_id=target_tenant, approver_role=role, actor_tenant_id=user_id,
+        )
     except KeyError as exc:
         return jsonify({"error": str(exc)}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    return jsonify({"status": "rolled_back_to", "policy": restored.model_dump()}), 200
+    return jsonify({
+        "status": "rolled_back_to",
+        "tenant_id": target_tenant,
+        "policy_scope": "global" if target_tenant == "__global__" else "tenant",
+        "policy": restored.model_dump(),
+    }), 200
 
 
 @app.route("/api/policies/<domain>/check-drift", methods=["POST"])
@@ -546,13 +578,19 @@ def check_policy_drift_and_recover(domain: str):
     payload = request.get_json(silent=True) or {}
     fallback_version = str(payload.get("fallback_version") or "").strip() or None
     min_window_samples = int(payload.get("min_window_samples", 5))
+    target_tenant = str(payload.get("tenant_id") or "").strip() or (user_id if role != "admin" else "__global__")
     try:
         result = adaptive_controller.promote_or_rollback_on_drift(
             domain=domain,
             fallback_version=fallback_version,
             actor=user_id,
             min_window_samples=max(1, min_window_samples),
+            tenant_id=target_tenant,
+            approver_role=role,
+            actor_tenant_id=user_id,
         )
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
     except (KeyError, ValueError) as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify(result), 200

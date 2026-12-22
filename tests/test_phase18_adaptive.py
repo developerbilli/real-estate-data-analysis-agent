@@ -278,3 +278,71 @@ def test_policy_specific_baseline_min_samples_ci_and_check_drift_endpoint(tmp_pa
     assert body["rolled_back"] is True
     assert body["active_policy_version"] == "v1"
     assert reg.get_active_policy("data_cleaning").version == "v1"
+
+
+def test_tenant_vs_global_policy_isolation_and_rbac(tmp_path: Path):
+    import pytest
+
+    svc = FeedbackLearningService(records_db_path=tmp_path / "iso_lr.db", policy_db_path=tmp_path / "iso_lp.db")
+    reg = PolicyRegistry(db_path=tmp_path / "iso_reg.db")
+    ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg, mode="active")
+
+    # Seed good decisions for tenant_a and tenant_b
+    for tenant in ("tenant_a", "tenant_b"):
+        for i in range(4):
+            db = svc.record_decision(
+                decision_id=f"{tenant}_b_{i}", dataset_version=1, business_objective="o",
+                domain="data_cleaning", context={"context_key": "o"},
+                selected_action={"cleaning_strategy": "drop"},
+                available_actions=["drop", "keep"], propensity=0.5, tenant_id=tenant,
+            )
+            svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+            dg = svc.record_decision(
+                decision_id=f"{tenant}_g_{i}", dataset_version=1, business_objective="o",
+                domain="data_cleaning", context={"context_key": "o"},
+                selected_action={"cleaning_strategy": "keep"},
+                available_actions=["drop", "keep"], propensity=0.5, tenant_id=tenant,
+            )
+            svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
+
+    ds_all = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    base = CandidatePolicy(version="base", domain="data_cleaning", default_action="drop")
+    global_pol = CandidatePolicy(version="glob_v1", domain="data_cleaning", default_action="keep")
+    tenant_a_pol = CandidatePolicy(version="ta_v1", domain="data_cleaning", default_action="keep")
+
+    reg.register_candidate(global_pol, evaluate_policy_offline(global_pol, base, ds_all.decisions), actor="trainer")
+    reg.register_candidate(tenant_a_pol, evaluate_policy_offline(tenant_a_pol, base, ds_all.decisions), actor="trainer", tenant_id="tenant_a")
+
+    # Non-admin approver CANNOT approve global policy or another tenant's policy
+    with pytest.raises(PermissionError, match="Global policy"):
+        reg.approve_policy("data_cleaning", "glob_v1", approved_by="app_a", approver_role="approver", actor_tenant_id="tenant_a")
+    with pytest.raises(PermissionError, match="Cannot manage policy"):
+        reg.approve_policy("data_cleaning", "ta_v1", approved_by="app_b", approver_role="approver", tenant_id="tenant_a", actor_tenant_id="tenant_b")
+
+    # Admin activates global; tenant_a approver activates tenant_a policy
+    reg.approve_policy("data_cleaning", "glob_v1", approved_by="super_admin", approver_role="admin")
+    reg.activate_policy("data_cleaning", "glob_v1", actor="super_admin", approver_role="admin")
+    reg.approve_policy("data_cleaning", "ta_v1", approved_by="app_a", approver_role="approver", tenant_id="tenant_a", actor_tenant_id="tenant_a")
+    reg.activate_policy("data_cleaning", "ta_v1", actor="app_a", tenant_id="tenant_a", approver_role="approver", actor_tenant_id="tenant_a")
+
+    # Tenant A gets tenant-specific policy; Tenant B falls back to global
+    pol_a, scope_a, eff_a = reg.get_effective_policy("data_cleaning", tenant_id="tenant_a")
+    pol_b, scope_b, eff_b = reg.get_effective_policy("data_cleaning", tenant_id="tenant_b")
+    assert pol_a.version == "ta_v1" and scope_a == "tenant" and eff_a == "tenant_a"
+    assert pol_b.version == "glob_v1" and scope_b == "global" and eff_b == "__global__"
+
+    # Tenant B safety failures must NOT pollute Tenant A's drift report
+    for i in range(6):
+        df = svc.record_decision(
+            decision_id=f"tb_fail_{i}", dataset_version=2, business_objective="o",
+            domain="data_cleaning", context={"context_key": "o"},
+            selected_action={"cleaning_strategy": "keep"},
+            available_actions=["drop", "keep"], propensity=1.0,
+            tenant_id="tenant_b", policy_version="ta_v1",
+        )
+        svc.record_verification_outcome(df.decision_id, passed=False, data_quality_score=0.1, hard_constraint_violated=True)
+
+    drift_a = ctrl.monitor_policy_drift("data_cleaning", tenant_id="tenant_a", min_window_samples=5)
+    assert drift_a.policy_scope == "tenant"
+    assert drift_a.sample_count == 0
+    assert drift_a.drift_detected is False

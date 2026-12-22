@@ -604,10 +604,16 @@ def evaluate_policy_with_holdout(
 
 
 ALLOWED_POLICY_APPROVERS = {"admin", "approver"}
+GLOBAL_TENANT_ID = "__global__"
+
+
+def _normalize_policy_tenant(tenant_id: Optional[str]) -> str:
+    clean = (tenant_id or "").strip()
+    return clean if clean else GLOBAL_TENANT_ID
 
 
 class PolicyRegistry:
-    """SQLite-backed versioned policy registry with approval gate, promotion, and rollback."""
+    """SQLite-backed versioned policy registry isolating tenant-specific and global policies."""
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
         self.db_path = db_path or Path("data/policy_registry.db")
@@ -617,6 +623,7 @@ class PolicyRegistry:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS policy_versions (
+                    tenant_id TEXT NOT NULL DEFAULT '__global__',
                     domain TEXT NOT NULL,
                     version TEXT NOT NULL,
                     status TEXT NOT NULL,
@@ -625,7 +632,7 @@ class PolicyRegistry:
                     approved_by TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    PRIMARY KEY (domain, version)
+                    PRIMARY KEY (tenant_id, domain, version)
                 )
                 """
             )
@@ -633,6 +640,7 @@ class PolicyRegistry:
                 """
                 CREATE TABLE IF NOT EXISTS policy_audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tenant_id TEXT NOT NULL DEFAULT '__global__',
                     domain TEXT NOT NULL,
                     version TEXT NOT NULL,
                     action TEXT NOT NULL,
@@ -642,84 +650,149 @@ class PolicyRegistry:
                 )
                 """
             )
+            # Safe migration for pre-existing tables without tenant_id
+            pv_cols = {r[1] for r in conn.execute("PRAGMA table_info(policy_versions)").fetchall()}
+            if "tenant_id" not in pv_cols:
+                conn.execute("ALTER TABLE policy_versions ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '__global__'")
+            al_cols = {r[1] for r in conn.execute("PRAGMA table_info(policy_audit_log)").fetchall()}
+            if "tenant_id" not in al_cols:
+                conn.execute("ALTER TABLE policy_audit_log ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '__global__'")
             conn.commit()
+
+    def _authorize_policy_scope(
+        self,
+        tenant_key: str,
+        approver_role: str,
+        actor_tenant_id: Optional[str] = None,
+    ) -> None:
+        if approver_role not in ALLOWED_POLICY_APPROVERS:
+            raise PermissionError(f"Role '{approver_role}' is not authorized to manage policies.")
+        if tenant_key == GLOBAL_TENANT_ID and approver_role != "admin":
+            raise PermissionError("Global policy promotion/rollback requires 'admin' role.")
+        if (
+            tenant_key != GLOBAL_TENANT_ID
+            and approver_role != "admin"
+            and actor_tenant_id is not None
+            and actor_tenant_id != tenant_key
+        ):
+            raise PermissionError(
+                f"Cannot manage policy for tenant '{tenant_key}' from tenant '{actor_tenant_id}'."
+            )
 
     def register_candidate(
         self,
         policy: CandidatePolicy,
         evaluation: OfflineEvaluationReport,
         actor: str = "offline_trainer",
+        tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        tkey = _normalize_policy_tenant(tenant_id)
         ts = _utc_now_iso()
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO policy_versions
-                (domain, version, status, policy_json, evaluation_json, approved_by, created_at, updated_at)
-                VALUES (?, ?, 'candidate', ?, ?, NULL, ?, ?)
+                (tenant_id, domain, version, status, policy_json, evaluation_json, approved_by, created_at, updated_at)
+                VALUES (?, ?, ?, 'candidate', ?, ?, NULL, ?, ?)
                 """,
-                (policy.domain, policy.version, policy.model_dump_json(), evaluation.model_dump_json(), ts, ts),
+                (tkey, policy.domain, policy.version, policy.model_dump_json(), evaluation.model_dump_json(), ts, ts),
             )
             conn.execute(
-                "INSERT INTO policy_audit_log (domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-                (policy.domain, policy.version, "registered", actor, f"snips_imp={evaluation.snips_improvement}", ts),
+                "INSERT INTO policy_audit_log (tenant_id, domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (tkey, policy.domain, policy.version, "registered", actor, f"snips_imp={evaluation.snips_improvement}", ts),
             )
             conn.commit()
-        return self.get_version(policy.domain, policy.version)  # type: ignore[return-value]
+        return self.get_version(policy.domain, policy.version, tenant_id=tkey)  # type: ignore[return-value]
 
-    def get_version(self, domain: str, version: str) -> Optional[Dict[str, Any]]:
+    def get_version(
+        self,
+        domain: str,
+        version: str,
+        tenant_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        tkey = _normalize_policy_tenant(tenant_id)
         with self._lock, sqlite3.connect(self.db_path) as conn:
             row = conn.execute(
                 """
-                SELECT domain, version, status, policy_json, evaluation_json, approved_by, created_at, updated_at
+                SELECT tenant_id, domain, version, status, policy_json, evaluation_json, approved_by, created_at, updated_at
                 FROM policy_versions
-                WHERE domain = ? AND version = ?
+                WHERE tenant_id = ? AND domain = ? AND version = ?
                 """,
-                (domain, version),
+                (tkey, domain, version),
             ).fetchone()
         if not row:
             return None
         return {
-            "domain": row[0],
-            "version": row[1],
-            "status": row[2],
-            "policy": CandidatePolicy.model_validate_json(row[3]),
-            "evaluation": OfflineEvaluationReport.model_validate_json(row[4]) if row[4] else None,
-            "approved_by": row[5],
-            "created_at": row[6],
-            "updated_at": row[7],
+            "tenant_id": row[0],
+            "scope": "global" if row[0] == GLOBAL_TENANT_ID else "tenant",
+            "domain": row[1],
+            "version": row[2],
+            "status": row[3],
+            "policy": CandidatePolicy.model_validate_json(row[4]),
+            "evaluation": OfflineEvaluationReport.model_validate_json(row[5]) if row[5] else None,
+            "approved_by": row[6],
+            "created_at": row[7],
+            "updated_at": row[8],
         }
 
-    def get_active_policy(self, domain: str) -> Optional[CandidatePolicy]:
+    def get_active_policy(
+        self,
+        domain: str,
+        tenant_id: Optional[str] = None,
+    ) -> Optional[CandidatePolicy]:
+        tkey = _normalize_policy_tenant(tenant_id)
         with self._lock, sqlite3.connect(self.db_path) as conn:
             row = conn.execute(
-                "SELECT policy_json FROM policy_versions WHERE domain = ? AND status = 'active' LIMIT 1",
-                (domain,),
+                "SELECT policy_json FROM policy_versions WHERE tenant_id = ? AND domain = ? AND status = 'active' LIMIT 1",
+                (tkey, domain),
             ).fetchone()
         return CandidatePolicy.model_validate_json(row[0]) if row else None
 
+    def get_effective_policy(
+        self,
+        domain: str,
+        tenant_id: Optional[str] = None,
+    ) -> Tuple[Optional[CandidatePolicy], Optional[str], str]:
+        """Resolve tenant-specific active policy first, falling back to global active policy.
+
+        Returns (policy, scope, effective_tenant_id).
+        """
+        tkey = _normalize_policy_tenant(tenant_id)
+        if tkey != GLOBAL_TENANT_ID:
+            tenant_pol = self.get_active_policy(domain, tenant_id=tkey)
+            if tenant_pol is not None:
+                return tenant_pol, "tenant", tkey
+        global_pol = self.get_active_policy(domain, tenant_id=GLOBAL_TENANT_ID)
+        if global_pol is not None:
+            return global_pol, "global", GLOBAL_TENANT_ID
+        return None, None, tkey
+
     def get_previous_approved_version(
-        self, domain: str, exclude_version: Optional[str] = None
+        self,
+        domain: str,
+        exclude_version: Optional[str] = None,
+        tenant_id: Optional[str] = None,
     ) -> Optional[str]:
-        """Return the most recently updated approved/rolled_back version for safe rollback."""
+        """Return the most recently updated approved/rolled_back version within the exact tenant/global scope."""
+        tkey = _normalize_policy_tenant(tenant_id)
         with self._lock, sqlite3.connect(self.db_path) as conn:
             if exclude_version is not None:
                 row = conn.execute(
                     """
                     SELECT version FROM policy_versions
-                    WHERE domain = ? AND status IN ('approved', 'rolled_back') AND version != ?
+                    WHERE tenant_id = ? AND domain = ? AND status IN ('approved', 'rolled_back') AND version != ?
                     ORDER BY updated_at DESC LIMIT 1
                     """,
-                    (domain, exclude_version),
+                    (tkey, domain, exclude_version),
                 ).fetchone()
             else:
                 row = conn.execute(
                     """
                     SELECT version FROM policy_versions
-                    WHERE domain = ? AND status IN ('approved', 'rolled_back')
+                    WHERE tenant_id = ? AND domain = ? AND status IN ('approved', 'rolled_back')
                     ORDER BY updated_at DESC LIMIT 1
                     """,
-                    (domain,),
+                    (tkey, domain),
                 ).fetchone()
         return str(row[0]) if row else None
 
@@ -729,101 +802,140 @@ class PolicyRegistry:
         version: str,
         approved_by: str,
         approver_role: str,
+        tenant_id: Optional[str] = None,
+        actor_tenant_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if approver_role not in ALLOWED_POLICY_APPROVERS:
-            raise PermissionError(f"Role '{approver_role}' is not authorized to approve policies.")
-        entry = self.get_version(domain, version)
+        tkey = _normalize_policy_tenant(tenant_id)
+        self._authorize_policy_scope(tkey, approver_role, actor_tenant_id)
+        entry = self.get_version(domain, version, tenant_id=tkey)
         if not entry:
-            raise KeyError(f"Policy '{domain}:{version}' not found.")
+            raise KeyError(f"Policy '{tkey}:{domain}:{version}' not found.")
         with self._lock, sqlite3.connect(self.db_path) as conn:
             reg_row = conn.execute(
-                "SELECT actor FROM policy_audit_log WHERE domain = ? AND version = ? AND action = 'registered' LIMIT 1",
-                (domain, version),
+                "SELECT actor FROM policy_audit_log WHERE tenant_id = ? AND domain = ? AND version = ? AND action = 'registered' LIMIT 1",
+                (tkey, domain, version),
             ).fetchone()
         if reg_row and reg_row[0] == approved_by:
             raise PermissionError("Separation of duties violation: policy registrar cannot approve their own policy.")
         eval_rep: Optional[OfflineEvaluationReport] = entry["evaluation"]
         if eval_rep is None or not eval_rep.passed_safety_gate:
-            raise ValueError(f"Policy '{domain}:{version}' failed safety gate and cannot be approved.")
+            raise ValueError(f"Policy '{tkey}:{domain}:{version}' failed safety gate and cannot be approved.")
         if not eval_rep.recommended_for_promotion:
             raise ValueError(
-                f"Policy '{domain}:{version}' did not outperform baseline offline and cannot be approved."
+                f"Policy '{tkey}:{domain}:{version}' did not outperform baseline offline and cannot be approved."
             )
 
         ts = _utc_now_iso()
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute(
-                "UPDATE policy_versions SET status = 'approved', approved_by = ?, updated_at = ? WHERE domain = ? AND version = ?",
-                (approved_by, ts, domain, version),
+                "UPDATE policy_versions SET status = 'approved', approved_by = ?, updated_at = ? WHERE tenant_id = ? AND domain = ? AND version = ?",
+                (approved_by, ts, tkey, domain, version),
             )
             conn.execute(
-                "INSERT INTO policy_audit_log (domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-                (domain, version, "approved", approved_by, f"role={approver_role}", ts),
+                "INSERT INTO policy_audit_log (tenant_id, domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (tkey, domain, version, "approved", approved_by, f"role={approver_role}", ts),
             )
             conn.commit()
-        return self.get_version(domain, version)  # type: ignore[return-value]
+        return self.get_version(domain, version, tenant_id=tkey)  # type: ignore[return-value]
 
-    def activate_policy(self, domain: str, version: str, actor: str) -> CandidatePolicy:
-        entry = self.get_version(domain, version)
+    def activate_policy(
+        self,
+        domain: str,
+        version: str,
+        actor: str,
+        tenant_id: Optional[str] = None,
+        approver_role: str = "admin",
+        actor_tenant_id: Optional[str] = None,
+    ) -> CandidatePolicy:
+        tkey = _normalize_policy_tenant(tenant_id)
+        self._authorize_policy_scope(tkey, approver_role, actor_tenant_id)
+        entry = self.get_version(domain, version, tenant_id=tkey)
         if not entry:
-            raise KeyError(f"Policy '{domain}:{version}' not found.")
+            raise KeyError(f"Policy '{tkey}:{domain}:{version}' not found.")
         if entry["status"] not in ("approved", "rolled_back"):
-            raise ValueError(f"Policy '{domain}:{version}' must be approved before activation (status='{entry['status']}').")
+            raise ValueError(f"Policy '{tkey}:{domain}:{version}' must be approved before activation (status='{entry['status']}').")
 
         ts = _utc_now_iso()
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute(
-                "UPDATE policy_versions SET status = 'rolled_back', updated_at = ? WHERE domain = ? AND status = 'active'",
-                (ts, domain),
+                "UPDATE policy_versions SET status = 'rolled_back', updated_at = ? WHERE tenant_id = ? AND domain = ? AND status = 'active'",
+                (ts, tkey, domain),
             )
             conn.execute(
-                "UPDATE policy_versions SET status = 'active', updated_at = ? WHERE domain = ? AND version = ?",
-                (ts, domain, version),
+                "UPDATE policy_versions SET status = 'active', updated_at = ? WHERE tenant_id = ? AND domain = ? AND version = ?",
+                (ts, tkey, domain, version),
             )
             conn.execute(
-                "INSERT INTO policy_audit_log (domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-                (domain, version, "activated", actor, "Promoted to active policy", ts),
+                "INSERT INTO policy_audit_log (tenant_id, domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (tkey, domain, version, "activated", actor, "Promoted to active policy", ts),
             )
             conn.commit()
         return entry["policy"]
 
-    def rollback_policy(self, domain: str, target_version: str, actor: str, reason: str = "") -> CandidatePolicy:
-        entry = self.get_version(domain, target_version)
+    def rollback_policy(
+        self,
+        domain: str,
+        target_version: str,
+        actor: str,
+        reason: str = "",
+        tenant_id: Optional[str] = None,
+        approver_role: str = "admin",
+        actor_tenant_id: Optional[str] = None,
+    ) -> CandidatePolicy:
+        tkey = _normalize_policy_tenant(tenant_id)
+        self._authorize_policy_scope(tkey, approver_role, actor_tenant_id)
+        entry = self.get_version(domain, target_version, tenant_id=tkey)
         if not entry:
-            raise KeyError(f"Rollback target policy '{domain}:{target_version}' not found.")
+            raise KeyError(f"Rollback target policy '{tkey}:{domain}:{target_version}' not found.")
         if entry["status"] not in ("approved", "rolled_back", "active"):
             raise ValueError(f"Cannot roll back to unapproved policy '{target_version}' (status='{entry['status']}').")
 
         ts = _utc_now_iso()
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute(
-                "UPDATE policy_versions SET status = 'rolled_back', updated_at = ? WHERE domain = ? AND status = 'active'",
-                (ts, domain),
+                "UPDATE policy_versions SET status = 'rolled_back', updated_at = ? WHERE tenant_id = ? AND domain = ? AND status = 'active'",
+                (ts, tkey, domain),
             )
             conn.execute(
-                "UPDATE policy_versions SET status = 'active', updated_at = ? WHERE domain = ? AND version = ?",
-                (ts, domain, target_version),
+                "UPDATE policy_versions SET status = 'active', updated_at = ? WHERE tenant_id = ? AND domain = ? AND version = ?",
+                (ts, tkey, domain, target_version),
             )
             conn.execute(
-                "INSERT INTO policy_audit_log (domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-                (domain, target_version, "rollback", actor, reason or "Rolled back active policy", ts),
+                "INSERT INTO policy_audit_log (tenant_id, domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (tkey, domain, target_version, "rollback", actor, reason or "Rolled back active policy", ts),
             )
             conn.commit()
         return entry["policy"]
 
-    def get_audit_log(self, domain: Optional[str] = None) -> List[Dict[str, Any]]:
+    def get_audit_log(
+        self,
+        domain: Optional[str] = None,
+        tenant_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(_normalize_policy_tenant(tenant_id))
+        if domain is not None:
+            clauses.append("domain = ?")
+            params.append(domain)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock, sqlite3.connect(self.db_path) as conn:
-            if domain:
-                rows = conn.execute(
-                    "SELECT domain, version, action, actor, detail, timestamp FROM policy_audit_log WHERE domain = ? ORDER BY id ASC",
-                    (domain,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT domain, version, action, actor, detail, timestamp FROM policy_audit_log ORDER BY id ASC"
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT tenant_id, domain, version, action, actor, detail, timestamp FROM policy_audit_log {where} ORDER BY id ASC",
+                tuple(params),
+            ).fetchall()
         return [
-            {"domain": r[0], "version": r[1], "action": r[2], "actor": r[3], "detail": r[4], "timestamp": r[5]}
+            {
+                "tenant_id": r[0],
+                "domain": r[1],
+                "version": r[2],
+                "action": r[3],
+                "actor": r[4],
+                "detail": r[5],
+                "timestamp": r[6],
+            }
             for r in rows
         ]
 
