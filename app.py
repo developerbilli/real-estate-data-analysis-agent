@@ -29,7 +29,7 @@ DATASET_REPOSITORY: Dict[str, Dict[str, Any]] = {
 
 workflow_graph = RealEstateWorkflowGraph(
     checkpointer=DurableCheckpointer(BASE_DIR / "data" / "checkpoints"),
-    approval_manager=ApprovalManager(),
+    approval_manager=ApprovalManager(storage_path=BASE_DIR / "data" / "checkpoints" / "approvals.json"),
 )
 
 
