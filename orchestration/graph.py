@@ -6,8 +6,7 @@ from typing import Optional
 
 from pydantic import ValidationError
 
-from data_prep.eda_engine import run_automated_eda
-from data_prep.feature_registry import engineer_features
+from data_prep.eda_engine import build_analysis_ready_dataset
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import requires_approval
 from hitl.human_review import pause_for_human_review
@@ -114,9 +113,7 @@ class RealEstateWorkflowGraph:
                     state.execution_status = "blocked"
                     self.checkpointer.save(state)
                     return state
-                rows = engineer_features(validated_rows)
-                state.data_profile["eda"] = run_automated_eda(rows)
-                if not rows:
+                if not validated_rows:
                     state.verification_result = {
                         "passed": False,
                         "status": "BLOCKED",
@@ -126,6 +123,20 @@ class RealEstateWorkflowGraph:
                     state.execution_status = "blocked"
                     self.checkpointer.save(state)
                     return state
+                prep_result = build_analysis_ready_dataset(
+                    validated_rows,
+                    dataset_id=state.dataset_ids[0] if state.dataset_ids else state.task_id,
+                )
+                rows = prep_result.rows
+                if state.data_profile is None:
+                    state.data_profile = {}
+                state.data_profile["eda"] = prep_result.eda_report.eda
+                state.data_profile["eda_report"] = {
+                    "discovered_relationships": prep_result.eda_report.discovered_relationships,
+                    "limitations": prep_result.eda_report.limitations,
+                    "markdown_report": prep_result.eda_report.markdown_report,
+                }
+                state.data_profile["feature_validation"] = prep_result.feature_validation.model_dump()
 
                 plan_metrics = [
                     m for m in (getattr(plan, "metrics_to_compute", None) or [])
