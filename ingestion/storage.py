@@ -1,14 +1,14 @@
-"""Immutable dataset storage with metadata, versioning, and SHA-256 checksums."""
+"""Immutable dataset storage with SQLite-backed transactional metadata, versioning, and SHA-256."""
 
 import hashlib
-import json
 import os
 import shutil
+import sqlite3
+import threading
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict
 
 from .loader import StandardizedDataset
 
@@ -32,34 +32,31 @@ class DuplicateDatasetError(Exception):
 
 
 class DatasetStorage:
-    """Stores uploaded datasets immutably with SHA-256 idempotency; never overwrites originals."""
+    """Stores uploaded datasets immutably with transactional SQLite metadata."""
 
     def __init__(self, storage_root: Path) -> None:
         self.storage_root = storage_root
         self.storage_root.mkdir(parents=True, exist_ok=True)
-        self._index_path = self.storage_root / "metadata_index.json"
-        self._versions: Dict[str, int] = {}
-        self._by_checksum: Dict[str, DatasetMetadata] = {}
-        self._load_index()
-
-    def _load_index(self) -> None:
-        if not self._index_path.exists():
-            return
-        raw = json.loads(self._index_path.read_text(encoding="utf-8"))
-        self._versions = raw.get("versions", {})
-        for k, v in raw.get("by_checksum", {}).items():
-            v["stored_path"] = Path(v["stored_path"])
-            self._by_checksum[k] = DatasetMetadata(**v)
-
-    def _save_index(self) -> None:
-        serialized = {
-            "versions": self._versions,
-            "by_checksum": {
-                k: {**asdict(m), "stored_path": str(m.stored_path)}
-                for k, m in self._by_checksum.items()
-            },
-        }
-        self._index_path.write_text(json.dumps(serialized, indent=2), encoding="utf-8")
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.storage_root / "metadata.db"), check_same_thread=False)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dataset_versions (
+                    dedup_key TEXT PRIMARY KEY,
+                    dataset_id TEXT NOT NULL,
+                    original_filename TEXT NOT NULL,
+                    upload_timestamp TEXT NOT NULL,
+                    file_format TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    row_count INTEGER NOT NULL,
+                    column_count INTEGER NOT NULL,
+                    owner TEXT NOT NULL,
+                    checksum TEXT NOT NULL,
+                    stored_path TEXT NOT NULL
+                )
+                """
+            )
 
     @staticmethod
     def compute_checksum(file_path: Path) -> str:
@@ -81,31 +78,71 @@ class DatasetStorage:
             raise ValueError(f"Unsupported duplicate_policy: {duplicate_policy}")
 
         checksum = self.compute_checksum(source_path)
-        key = f"{owner}:{source_id}:{checksum}"
-        if key in self._by_checksum:
-            if duplicate_policy == "return_existing":
-                return self._by_checksum[key]
-            if duplicate_policy == "reject":
-                raise DuplicateDatasetError(
-                    f"Duplicate upload for owner '{owner}', source '{source_id}' with checksum {checksum[:12]}."
-                )
-
+        dedup_key = f"{owner}:{source_id}:{checksum}"
         filename = source_path.name
-        ver_key = f"{owner}:{filename}"
-        version = self._versions.get(ver_key, 0) + 1
-        self._versions[ver_key] = version
 
-        dataset_id = f"ds_{uuid.uuid4().hex[:8]}"
-        dest_dir = self.storage_root / dataset_id / f"v{version}"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = dest_dir / filename
-        shutil.copy2(source_path, dest_path)
-        os.chmod(dest_path, 0o444)
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT dataset_id, original_filename, upload_timestamp, file_format, version, "
+                "row_count, column_count, owner, checksum, stored_path "
+                "FROM dataset_versions WHERE dedup_key = ?",
+                (dedup_key,),
+            ).fetchone()
+            if row:
+                if duplicate_policy == "return_existing":
+                    return DatasetMetadata(
+                        dataset_id=row[0],
+                        original_filename=row[1],
+                        upload_timestamp=row[2],
+                        file_format=row[3],
+                        version=row[4],
+                        row_count=row[5],
+                        column_count=row[6],
+                        owner=row[7],
+                        checksum=row[8],
+                        stored_path=Path(row[9]),
+                    )
+                if duplicate_policy == "reject":
+                    raise DuplicateDatasetError(
+                        f"Duplicate upload for owner '{owner}', source '{source_id}' with checksum {checksum[:12]}."
+                    )
 
-        meta = DatasetMetadata(
+            prev_ver = self._conn.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM dataset_versions WHERE owner = ? AND original_filename = ?",
+                (owner, filename),
+            ).fetchone()[0]
+            version = int(prev_ver) + 1
+
+            dataset_id = f"ds_{uuid.uuid4().hex[:8]}"
+            dest_dir = self.storage_root / dataset_id / f"v{version}"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_path = dest_dir / filename
+            shutil.copy2(source_path, dest_path)
+            os.chmod(dest_path, 0o444)
+
+            ts = datetime.now(timezone.utc).isoformat()
+            store_key = dedup_key if duplicate_policy != "new_version" else f"{dedup_key}:v{version}"
+            self._conn.execute(
+                "INSERT OR REPLACE INTO dataset_versions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    store_key,
+                    dataset_id,
+                    filename,
+                    ts,
+                    dataset.file_format,
+                    version,
+                    len(dataset.rows),
+                    len(dataset.columns),
+                    owner,
+                    checksum,
+                    str(dest_path),
+                ),
+            )
+
+        return DatasetMetadata(
             dataset_id=dataset_id,
             original_filename=filename,
-            upload_timestamp=datetime.now(timezone.utc).isoformat(),
+            upload_timestamp=ts,
             file_format=dataset.file_format,
             version=version,
             row_count=len(dataset.rows),
@@ -114,7 +151,3 @@ class DatasetStorage:
             checksum=checksum,
             stored_path=dest_path,
         )
-        self._by_checksum[key] = meta
-        self._save_index()
-        return meta
-

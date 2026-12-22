@@ -192,8 +192,8 @@ def upload_dataset():
     if "file" not in request.files:
         return jsonify({"error": "No file provided."}), 400
     f = request.files["file"]
-    if not f.filename or not f.filename.lower().endswith(".csv"):
-        return jsonify({"error": "Please upload a valid .csv file."}), 400
+    if not f.filename or not f.filename.lower().endswith((".csv", ".xlsx")):
+        return jsonify({"error": "Please upload a valid .csv or .xlsx file."}), 400
 
     dataset_id = f"ds_{uuid.uuid4().hex[:10]}"
     clean_name = secure_filename(f.filename)
