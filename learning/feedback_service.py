@@ -63,7 +63,13 @@ class FeedbackLearningService:
         decision_id: Optional[str] = None,
         verification: Optional[Dict[str, Any]] = None,
         policy_version: Optional[str] = None,
+        executed_action: Optional[Dict[str, Any]] = None,
+        execution_mode: str = "active",
+        shadow_recommended_action: Optional[Dict[str, Any]] = None,
+        shadow_policy_version: Optional[str] = None,
+        shadow_propensity: Optional[float] = None,
     ) -> LearningRecord:
+        exec_act = executed_action or selected_action
         rec = LearningRecord(
             decision_id=decision_id or f"dec_{uuid.uuid4().hex[:12]}",
             dataset_version=dataset_version,
@@ -73,7 +79,12 @@ class FeedbackLearningService:
             available_actions=list(available_actions or []),
             propensity=propensity,
             context=context,
-            selected_action=selected_action,
+            selected_action=exec_act,
+            executed_action=exec_act,
+            execution_mode=execution_mode,
+            shadow_recommended_action=shadow_recommended_action,
+            shadow_policy_version=shadow_policy_version,
+            shadow_propensity=shadow_propensity,
             verification=verification or {},
             policy_version=policy_version or self.policy_version,
         )

@@ -25,6 +25,11 @@ class LearningRecord(BaseModel):
     propensity: Optional[float] = None
     context: Dict[str, Any] = Field(default_factory=dict)
     selected_action: Dict[str, Any] = Field(default_factory=dict)
+    executed_action: Optional[Dict[str, Any]] = None
+    execution_mode: str = "active"  # active | shadow
+    shadow_recommended_action: Optional[Dict[str, Any]] = None
+    shadow_policy_version: Optional[str] = None
+    shadow_propensity: Optional[float] = None
     verification: Dict[str, Any] = Field(default_factory=dict)
     human_feedback: Dict[str, Any] = Field(default_factory=dict)
     business_outcome: Dict[str, Any] = Field(default_factory=dict)
@@ -241,6 +246,11 @@ class LearningRecordStore:
                 "context": rec.context,
                 "available_actions": rec.available_actions,
                 "selected_action": rec.selected_action,
+                "executed_action": rec.executed_action or rec.selected_action,
+                "execution_mode": rec.execution_mode,
+                "shadow_recommended_action": rec.shadow_recommended_action,
+                "shadow_policy_version": rec.shadow_policy_version,
+                "shadow_propensity": rec.shadow_propensity,
                 "propensity": rec.propensity,
                 "verification": verification,
                 "human_feedback": human_feedback,

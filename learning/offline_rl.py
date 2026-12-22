@@ -155,7 +155,8 @@ def build_historical_decision_dataset(
     violations = 0
 
     for row in raw_rows:
-        action = _extract_action(row.get("selected_action") or {})
+        # Always use the truly executed action — never credit baseline outcome to a shadow recommendation.
+        action = _extract_action(row.get("executed_action") or row.get("selected_action") or {})
         if not action:
             skipped_action += 1
             continue
@@ -224,6 +225,49 @@ def build_historical_decision_dataset(
         skipped_missing_action=skipped_action,
         safety_violation_count=violations,
     )
+
+
+def summarize_shadow_vs_executed(
+    store: LearningRecordStore,
+    domain: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Report action coverage and shadow-vs-executed divergence without assigning baseline outcomes to shadow actions."""
+    rows = store.build_learning_dataset(domain=domain, tenant_id=tenant_id, only_with_feedback=False)
+    exec_counts: Dict[str, int] = {}
+    shadow_counts: Dict[str, int] = {}
+    shadow_total = 0
+    agreements = 0
+
+    for row in rows:
+        ea = _extract_action(row.get("executed_action") or row.get("selected_action") or {})
+        if ea:
+            exec_counts[ea] = exec_counts.get(ea, 0) + 1
+        if row.get("execution_mode") == "shadow" and row.get("shadow_recommended_action"):
+            shadow_total += 1
+            sa = _extract_action(row["shadow_recommended_action"])
+            if sa:
+                shadow_counts[sa] = shadow_counts.get(sa, 0) + 1
+                if sa == ea:
+                    agreements += 1
+
+    unobserved = sorted(a for a in shadow_counts.keys() if exec_counts.get(a, 0) == 0)
+    warnings: List[str] = []
+    if unobserved:
+        warnings.append(
+            f"Shadow-recommended action(s) {unobserved} have ZERO executed outcome records; "
+            "offline counterfactual outcomes cannot be estimated from baseline runs alone."
+        )
+    return {
+        "total_decisions": len(rows),
+        "shadow_decisions": shadow_total,
+        "agreement_count": agreements,
+        "agreement_rate": round(agreements / shadow_total, 4) if shadow_total > 0 else None,
+        "executed_action_counts": exec_counts,
+        "shadow_action_counts": shadow_counts,
+        "unobserved_shadow_actions": unobserved,
+        "warnings": warnings,
+    }
 
 
 def train_offline_policy(

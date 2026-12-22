@@ -346,3 +346,76 @@ def test_tenant_vs_global_policy_isolation_and_rbac(tmp_path: Path):
     assert drift_a.policy_scope == "tenant"
     assert drift_a.sample_count == 0
     assert drift_a.drift_detected is False
+
+
+def test_shadow_recommendation_never_receives_baseline_outcome(tmp_path: Path):
+    from learning.offline_rl import summarize_shadow_vs_executed
+
+    csv_file = tmp_path / "units_shadow_sep.csv"
+    csv_file.write_text(
+        "unit_id,project_id,availability_status,price,area_sqft,locality,property_type\n"
+        "U1,P1,Available,4000000,1000,Bopal,Residential\n"
+        "U2,P1,Sold,5000000,1000,Bopal,Residential\n"
+        "U3,P1,Available,6000000,1000,Bopal,Residential\n"
+        "U4,P1,Available,,1000,Bopal,Residential\n",
+        encoding="utf-8",
+    )
+    svc = FeedbackLearningService(records_db_path=tmp_path / "ss_lr.db", policy_db_path=tmp_path / "ss_lp.db")
+    reg = PolicyRegistry(db_path=tmp_path / "ss_reg.db")
+    # Promote an active policy recommending 'impute_cohort', then run controller in shadow mode
+    cand = CandidatePolicy(version="imp_sh_v1", domain="data_cleaning", default_action="impute_cohort")
+    fake_base = CandidatePolicy(version="b0", domain="data_cleaning", default_action="contract_validation_and_quarantine")
+    dummy_decisions = []
+    for i in range(6):
+        # Create a separate seed store so our real store ONLY has the shadow run
+        pass
+    seed_svc = FeedbackLearningService(records_db_path=tmp_path / "seed_lr.db", policy_db_path=tmp_path / "seed_lp.db")
+    for i in range(6):
+        d = seed_svc.record_decision(
+            decision_id=f"s_{i}", dataset_version=1, business_objective="o",
+            domain="data_cleaning", context={"context_key": "o"},
+            selected_action={"cleaning_strategy": "impute_cohort"},
+            available_actions=["impute_cohort", "contract_validation_and_quarantine"],
+            propensity=0.5,
+        )
+        seed_svc.record_verification_outcome(d.decision_id, passed=True, data_quality_score=0.95)
+    seed_ds = build_historical_decision_dataset(seed_svc.store, domain="data_cleaning")
+    ev = evaluate_policy_offline(cand, fake_base, seed_ds.decisions, min_ess=2.0)
+    ev.recommended_for_promotion = True
+    reg.register_candidate(cand, ev, actor="trainer")
+    reg.approve_policy("data_cleaning", "imp_sh_v1", approved_by="admin1", approver_role="admin")
+    reg.activate_policy("data_cleaning", "imp_sh_v1", actor="admin1")
+
+    ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg, mode="shadow")
+    graph = RealEstateWorkflowGraph(
+        checkpointer=DurableCheckpointer(tmp_path / "cp_ss"),
+        approval_manager=ApprovalManager(storage_path=tmp_path / "app_ss.db"),
+        feedback_service=svc,
+        adaptive_controller=ctrl,
+    )
+    graph.run(
+        AgentState(task_id="task_shadow_sep", dataset_ids=["ds_ss"], user_query="Analyze"),
+        dataset_path=csv_file,
+        requested_by="alice",
+        business_objective="o",
+    )
+
+    rec = svc.store.get("dec_task_shadow_sep")
+    assert rec.execution_mode == "shadow"
+    assert rec.executed_action["cleaning_strategy"] == "contract_validation_and_quarantine"
+    assert rec.selected_action["cleaning_strategy"] == "contract_validation_and_quarantine"
+    assert rec.shadow_recommended_action["cleaning_strategy"] == "impute_cohort"
+    assert rec.shadow_policy_version == "imp_sh_v1"
+    assert rec.shadow_propensity == 1.0
+
+    # Offline RL dataset contains ONLY the executed baseline action — never impute_cohort
+    ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    assert len(ds.decisions) == 1
+    assert ds.decisions[0].logged_action == "contract_validation_and_quarantine"
+
+    # Coverage summary flags impute_cohort as having ZERO executed outcome data
+    cov = summarize_shadow_vs_executed(svc.store, domain="data_cleaning")
+    assert cov["shadow_decisions"] == 1
+    assert cov["agreement_rate"] == 0.0
+    assert cov["unobserved_shadow_actions"] == ["impute_cohort"]
+    assert any("ZERO executed outcome records" in w for w in cov["warnings"])

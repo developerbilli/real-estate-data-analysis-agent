@@ -301,6 +301,13 @@ class RealEstateWorkflowGraph:
                         .get("completeness_pct", 0.0)
                     )
                     pm = state.policy_metadata or {}
+                    exec_name = pm.get("executed_action") or pm.get("selected_action") or "contract_validation_and_quarantine"
+                    shadow_rec = pm.get("shadow_recommendation")
+                    shadow_action_obj = (
+                        {"cleaning_strategy": shadow_rec["selected_action"]}
+                        if isinstance(shadow_rec, dict) and shadow_rec.get("selected_action")
+                        else None
+                    )
                     self.feedback_service.record_decision(
                         decision_id=dec_id,
                         dataset_version=state.dataset_version,
@@ -311,7 +318,12 @@ class RealEstateWorkflowGraph:
                             "dataset_ids": state.dataset_ids,
                             "context_key": pm.get("context_key") or business_objective or str((state.analysis_plan or {}).get("intent") or "general_analysis"),
                         },
-                        selected_action={"cleaning_strategy": pm.get("selected_action") or "contract_validation_and_quarantine"},
+                        selected_action={"cleaning_strategy": exec_name},
+                        executed_action={"cleaning_strategy": exec_name},
+                        execution_mode=str(pm.get("mode") or "active"),
+                        shadow_recommended_action=shadow_action_obj,
+                        shadow_policy_version=shadow_rec.get("policy_version") if isinstance(shadow_rec, dict) else None,
+                        shadow_propensity=shadow_rec.get("propensity") if isinstance(shadow_rec, dict) else None,
                         available_actions=pm.get("available_actions") or ["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"],
                         propensity=pm.get("propensity", 1.0),
                         tenant_id=requested_by,
