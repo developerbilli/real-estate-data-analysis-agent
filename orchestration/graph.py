@@ -272,6 +272,37 @@ class RealEstateWorkflowGraph:
                 state.benchmarks = bm_results
                 risks = self.risk_scorer.evaluate_location_risks(rows)
                 state.risks = [r.model_dump() for r in risks]
+            elif "project_id" in rows[0] and rows[0].get("extraction_method") == "rule_based_regex":
+                # Project-level structured dataset converted from an unstructured document
+                p_row = rows[0]
+                ds_ref = state.dataset_ids[0] if state.dataset_ids else state.task_id
+                proj_metrics = []
+                for m_name, col, unit in (
+                    ("total_units", "total_units", "units"),
+                    ("available_units", "available_units", "units"),
+                    ("starting_price_inr", "starting_price_inr", "INR"),
+                ):
+                    raw_val = p_row.get(col)
+                    if raw_val not in (None, ""):
+                        proj_metrics.append({
+                            "metric_name": m_name,
+                            "value": float(raw_val),
+                            "unit": unit,
+                            "dataset_id": ds_ref,
+                            "source_columns": [col],
+                            "formula": f"extracted_project.{col}",
+                            "status": "needs_human_review",
+                            "limitations": ["Extracted from unstructured document via rule-based regex; confirm against source."],
+                        })
+                state.metrics = proj_metrics
+                review_items = [x for x in str(p_row.get("review_fields") or "").split(";") if x]
+                state.quality_report = {
+                    "dataset_level": "project_level_unstructured",
+                    "needs_human_review": str(p_row.get("needs_human_review")).lower() == "true",
+                    "review_fields": review_items,
+                    "source_file": p_row.get("source_file"),
+                    "extraction_method": p_row.get("extraction_method"),
+                }
             state.completed_steps.append("metrics_analysis")
             self.tracer.record("metrics_analysis", "ok", t0)
             self.checkpointer.save(state)
@@ -326,6 +357,17 @@ class RealEstateWorkflowGraph:
                     benchmark_tier=bm_tiers[0] if bm_tiers else None,
                 )
                 state.verification_result = v_res.model_dump()
+            elif rows and rows[0].get("extraction_method") == "rule_based_regex":
+                # Honest review gate: rule-based unstructured extractions always require human confirmation
+                review_fields = [x for x in str(rows[0].get("review_fields") or "").split(";") if x]
+                state.verification_result = {
+                    "passed": False,
+                    "status": "NEEDS_HUMAN_REVIEW",
+                    "failed_layers": ["Layer 1: Data"],
+                    "issues": [
+                        f"Project-level dataset extracted from '{rows[0].get('source_file')}' via rule-based regex requires human verification before publication."
+                    ] + ([f"Fields flagged for review: {review_fields}"] if review_fields else []),
+                }
             else:
                 state.verification_result = {
                     "passed": False,

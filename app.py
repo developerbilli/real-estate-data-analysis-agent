@@ -10,7 +10,7 @@ from typing import Dict, Any
 from flask import Flask, jsonify, render_template, request
 from werkzeug.utils import secure_filename
 
-from data_prep.unstructured_extractor import extract_project_from_file
+from data_prep.unstructured_extractor import extract_project_from_file, write_structured_project_csv
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import UnauthorizedActionError
 from hitl.auth import create_jwt_token, get_jwt_secret, hash_password, verify_jwt_token, verify_password
@@ -279,16 +279,41 @@ def upload_dataset():
     checksum = DatasetStorage.compute_checksum(dest)
     if is_unstructured:
         use_ocr = str(request.form.get("use_ocr", "false")).lower() == "true"
+        structured_name = f"{clean_name}.structured.csv"
+        structured_dest = safe_upload_path(UPLOAD_DIR, f"{dataset_id}_{structured_name}")
         try:
             extracted = extract_project_from_file(dest, use_ocr=use_ocr)
+            materialized = write_structured_project_csv(
+                extracted,
+                structured_dest,
+                project_id=f"PRJ-{dataset_id[3:].upper()}",
+            )
+            structured_checksum = DatasetStorage.compute_checksum(structured_dest)
+            with sqlite3.connect(DATASET_DB_PATH) as conn:
+                prev_ver = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) FROM datasets WHERE owner = ? AND filename = ?",
+                    (user_id, structured_name),
+                ).fetchone()[0]
+                version = int(prev_ver) + 1
+                conn.execute(
+                    "INSERT INTO datasets (dataset_id, owner, path, filename, version, checksum) VALUES (?, ?, ?, ?, ?, ?)",
+                    (dataset_id, user_id, str(structured_dest), structured_name, version, structured_checksum),
+                )
         except Exception as exc:
             dest.unlink(missing_ok=True)
+            structured_dest.unlink(missing_ok=True)
             return jsonify({"error": f"Document extraction failed: {exc}"}), 400
         return jsonify({
+            "dataset_id": dataset_id,
             "document_id": dataset_id,
             "filename": clean_name,
-            "checksum": checksum,
+            "structured_filename": structured_name,
+            "version": version,
+            "checksum": structured_checksum,
+            "source_checksum": checksum,
             "kind": "unstructured_document",
+            "needs_human_review": materialized["needs_human_review"],
+            "review_fields": materialized["review_fields"],
             "extracted_record": extracted.model_dump(),
         })
     try:

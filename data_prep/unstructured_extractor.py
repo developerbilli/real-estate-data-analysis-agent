@@ -277,3 +277,81 @@ def extract_project_from_file(path: Path, use_ocr: bool = False) -> ExtractedPro
     spans, warn = extract_structured_spans(path, use_ocr=use_ocr)
     text = "\n".join(s.text for s in spans if ",col:" not in s.location)
     return extract_project_entities(text, source_file=path.name, spans=spans, extra_warnings=warn)
+
+
+def assess_review_requirements(record: ExtractedProjectRecord) -> List[str]:
+    """Identify missing key fields, extraction warnings, or low completeness requiring human review."""
+    review_fields: List[str] = []
+    for required_field in ("project_name", "city", "starting_price_inr", "total_units", "available_units"):
+        if getattr(record, required_field) is None:
+            review_fields.append(required_field)
+    if record.warnings:
+        review_fields.append("extraction_warnings")
+    if record.completeness_score < 0.7:
+        review_fields.append("low_completeness")
+    return review_fields
+
+
+def write_structured_project_csv(
+    record: ExtractedProjectRecord,
+    output_path: Path,
+    project_id: str,
+) -> Dict[str, Any]:
+    """Convert an ExtractedProjectRecord into a formula-safe structured project-level CSV dataset."""
+    import csv
+    from reporting.exporter import sanitize_csv_cell
+
+    review_fields = assess_review_requirements(record)
+    needs_review = bool(review_fields)
+    columns = [
+        "project_id",
+        "project_name",
+        "city",
+        "state",
+        "property_type",
+        "configuration",
+        "starting_price_inr",
+        "total_units",
+        "available_units",
+        "project_status",
+        "expected_completion",
+        "source_file",
+        "extraction_method",
+        "completeness_score",
+        "needs_human_review",
+        "review_fields",
+        "provenance_json",
+        "provenance_locations_json",
+    ]
+    row = {
+        "project_id": project_id,
+        "project_name": record.project_name or "",
+        "city": record.city or "",
+        "state": record.state or "",
+        "property_type": record.property_type or "",
+        "configuration": record.configuration or "",
+        "starting_price_inr": "" if record.starting_price_inr is None else record.starting_price_inr,
+        "total_units": "" if record.total_units is None else record.total_units,
+        "available_units": "" if record.available_units is None else record.available_units,
+        "project_status": record.project_status or "",
+        "expected_completion": record.expected_completion or "",
+        "source_file": record.source_file,
+        "extraction_method": record.extraction_method,
+        "completeness_score": record.completeness_score,
+        "needs_human_review": "true" if needs_review else "false",
+        "review_fields": ";".join(review_fields),
+        "provenance_json": json.dumps(record.provenance, sort_keys=True),
+        "provenance_locations_json": json.dumps(record.provenance_locations, sort_keys=True),
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=columns)
+        writer.writeheader()
+        writer.writerow({k: sanitize_csv_cell(v) for k, v in row.items()})
+
+    return {
+        "path": str(output_path),
+        "needs_human_review": needs_review,
+        "review_fields": review_fields,
+        "row": row,
+    }

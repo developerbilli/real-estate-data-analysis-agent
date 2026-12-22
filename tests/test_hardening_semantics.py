@@ -499,3 +499,55 @@ def test_mixed_cohort_benchmark_comparison_never_blends_populations(tmp_path: Pa
     # SG Highway Commercial: actual 12000 vs benchmark 10000 -> +20.0%
     assert by_cohort[("SG Highway", "Commercial")]["status"] == "compared"
     assert by_cohort[("SG Highway", "Commercial")]["difference_pct"] == 20.0
+
+
+def test_unstructured_document_materializes_versioned_dataset_and_analyzes(tmp_path: Path, monkeypatch):
+    import io
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "DATASET_DB_PATH", tmp_path / "datasets.db")
+    monkeypatch.setattr(app_module, "UPLOAD_DIR", tmp_path / "uploads")
+    (tmp_path / "uploads").mkdir(parents=True, exist_ok=True)
+    wf = RealEstateWorkflowGraph(
+        checkpointer=DurableCheckpointer(tmp_path / "cp_doc"),
+        approval_manager=ApprovalManager(storage_path=tmp_path / "app_doc.db"),
+    )
+    monkeypatch.setattr(app_module, "workflow_graph", wf)
+    app_module._init_dataset_db()
+    app_module._ensure_security_tables()
+
+    client = app_module.app.test_client()
+    client.post("/api/auth/register", json={"user_id": "doc_owner", "password": "Password12345"})
+    client.post("/api/auth/register", json={"user_id": "doc_other", "password": "Password12345"})
+    hdr_owner = {"Authorization": f"Bearer {client.post('/api/auth/login', json={'user_id': 'doc_owner', 'password': 'Password12345'}).get_json()['access_token']}"}
+    hdr_other = {"Authorization": f"Bearer {client.post('/api/auth/login', json={'user_id': 'doc_other', 'password': 'Password12345'}).get_json()['access_token']}"}
+
+    content = (
+        b"Project: Emerald Heights\n"
+        b"Location: Surat, Gujarat\n"
+        b"3BHK starting at 1.1 Cr.\n"
+        b"Total units: 80\n"
+    )  # Intentionally missing Available units to trigger review_fields
+    r1 = client.post("/api/upload", headers=hdr_owner, data={"file": (io.BytesIO(content), "emerald.txt")}, content_type="multipart/form-data")
+    assert r1.status_code == 200
+    b1 = r1.get_json()
+    assert b1["version"] == 1
+    assert b1["dataset_id"].startswith("ds_")
+    assert b1["needs_human_review"] is True
+    assert "available_units" in b1["review_fields"]
+    assert len(b1["checksum"]) == 64
+
+    # Re-upload increments dataset version
+    r2 = client.post("/api/upload", headers=hdr_owner, data={"file": (io.BytesIO(content), "emerald.txt")}, content_type="multipart/form-data")
+    assert r2.status_code == 200
+    assert r2.get_json()["version"] == 2
+
+    # Cross-user access blocked
+    assert client.post("/api/analyze", headers=hdr_other, json={"question": "Summary?", "dataset_id": b1["dataset_id"]}).status_code == 403
+
+    # Owner can analyze the converted dataset directly; workflow blocks publication for human review
+    r_an = client.post("/api/analyze", headers=hdr_owner, json={"question": "Summarize project", "dataset_id": b1["dataset_id"]})
+    assert r_an.status_code == 200
+    an_body = r_an.get_json()
+    assert an_body["verification"]["passed"] is False
+    assert any("rule-based regex requires human verification" in d for d in an_body["verification"]["discrepancies"])
