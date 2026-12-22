@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Optional
 
 from hitl.approval_manager import ApprovalManager
+from hitl.approval_policy import requires_approval
 from hitl.human_review import pause_for_human_review
 from ingestion.loader import DatasetLoader
 from insights.insight_agent import InsightAgent
@@ -117,7 +118,7 @@ class RealEstateWorkflowGraph:
             self.checkpointer.save(state)
 
         next_node = route_after_verification(state)
-        if require_final_approval and state.approval_status == "not_required":
+        if (require_final_approval or requires_approval("final_report_publication")) and state.approval_status == "not_required":
             state.approval_status = "pending"
             req = pause_for_human_review(
                 self.approval_manager,
@@ -170,14 +171,13 @@ class RealEstateWorkflowGraph:
             self.checkpointer.save(state)
             raise PermissionError("Cannot publish report: verification has not passed.")
 
-        if state.pending_approval_id:
-            self.approval_manager.enforce(
-                "final_report_publication",
-                state.pending_approval_id,
-                dataset_id=state.dataset_ids[0] if state.dataset_ids else None,
-                dataset_version=1,
-                request_id=state.task_id,
-            )
+        self.approval_manager.enforce(
+            "final_report_publication",
+            state.pending_approval_id,
+            dataset_id=state.dataset_ids[0] if state.dataset_ids else None,
+            dataset_version=1,
+            request_id=state.task_id,
+        )
 
         state.current_node = "report_generation"
         state.final_report = {
