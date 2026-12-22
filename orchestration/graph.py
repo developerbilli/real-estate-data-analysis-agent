@@ -87,7 +87,12 @@ class RealEstateWorkflowGraph:
                 )
                 state.verification_result = v_res.model_dump()
             else:
-                state.verification_result = {"passed": True, "status": "VERIFIED", "failed_layers": [], "issues": []}
+                state.verification_result = {
+                    "passed": False,
+                    "status": "BLOCKED",
+                    "failed_layers": ["Layer 1: Data"],
+                    "issues": ["Missing unit rows or computed metrics for verification."],
+                }
             state.completed_steps.append("verification")
             self.tracer.record("verification", "ok", t0)
             self.checkpointer.save(state)

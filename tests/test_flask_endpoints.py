@@ -33,10 +33,10 @@ def test_flask_upload_ownership_and_jwt_auth():
     )
     assert res_bad.status_code == 400
 
-    # Valid CSV upload by alice
+    # Valid CSV upload by alice (unit-level schema)
     csv_bytes = (
-        b"project_id,project_name,property_type,area,price,price_per_sqft,total_units,available_units,sold_units,project_status,possession_date,developer\n"
-        b"P1,Test Tower,Residential,Satellite,5000000,5000,10,4,6,Active,2027-01-01,Apex\n"
+        b"unit_id,project_id,availability_status,price,area_sqft\n"
+        b"U1,P1,Available,5000000,1000\n"
     )
     res_up = client.post(
         "/api/upload",
