@@ -45,3 +45,24 @@ def test_learning_record_store_and_composite_reward(tmp_path: Path):
     assert loaded[0].decision_id == "decision_001"
     assert loaded[0].policy_version == "cleaning_policy_v1"
 
+
+
+def test_reward_validation_propensity_and_append_only(tmp_path: Path):
+    import sqlite3
+    import pytest
+
+    with pytest.raises(ValueError):
+        compute_composite_reward(1.5, 1.0, 1.0, 1.0, 1.0)
+    with pytest.raises(ValueError):
+        compute_composite_reward(float("nan"), 1.0, 1.0, 1.0, 1.0)
+
+    learner = BoundedPolicyLearner(db_path=tmp_path / "prop.db")
+    action, prop = learner.select_action_with_propensity("data_cleaning", "ctx", ["a", "b"], epsilon=0.2)
+    assert action in ("a", "b")
+    assert 0.0 < prop <= 1.0
+
+    store = LearningRecordStore(db_path=tmp_path / "append.db")
+    rec = LearningRecord(decision_id="d_imm", dataset_version=1, business_objective="obj")
+    store.save(rec)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.save(rec)

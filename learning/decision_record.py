@@ -45,7 +45,7 @@ class LearningRecordStore:
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO learning_records
+                INSERT INTO learning_records
                 (decision_id, dataset_version, business_objective, policy_version, payload_json)
                 VALUES (?, ?, ?, ?, ?)
                 """,
