@@ -1,9 +1,11 @@
 """Immutable dataset storage with metadata, versioning, and SHA-256 checksums."""
 
 import hashlib
+import json
+import os
 import shutil
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict
@@ -35,8 +37,29 @@ class DatasetStorage:
     def __init__(self, storage_root: Path) -> None:
         self.storage_root = storage_root
         self.storage_root.mkdir(parents=True, exist_ok=True)
+        self._index_path = self.storage_root / "metadata_index.json"
         self._versions: Dict[str, int] = {}
-        self._by_checksum: Dict[tuple, DatasetMetadata] = {}
+        self._by_checksum: Dict[str, DatasetMetadata] = {}
+        self._load_index()
+
+    def _load_index(self) -> None:
+        if not self._index_path.exists():
+            return
+        raw = json.loads(self._index_path.read_text(encoding="utf-8"))
+        self._versions = raw.get("versions", {})
+        for k, v in raw.get("by_checksum", {}).items():
+            v["stored_path"] = Path(v["stored_path"])
+            self._by_checksum[k] = DatasetMetadata(**v)
+
+    def _save_index(self) -> None:
+        serialized = {
+            "versions": self._versions,
+            "by_checksum": {
+                k: {**asdict(m), "stored_path": str(m.stored_path)}
+                for k, m in self._by_checksum.items()
+            },
+        }
+        self._index_path.write_text(json.dumps(serialized, indent=2), encoding="utf-8")
 
     @staticmethod
     def compute_checksum(file_path: Path) -> str:
@@ -58,24 +81,26 @@ class DatasetStorage:
             raise ValueError(f"Unsupported duplicate_policy: {duplicate_policy}")
 
         checksum = self.compute_checksum(source_path)
-        key = (source_id, checksum)
+        key = f"{owner}:{source_id}:{checksum}"
         if key in self._by_checksum:
             if duplicate_policy == "return_existing":
                 return self._by_checksum[key]
             if duplicate_policy == "reject":
                 raise DuplicateDatasetError(
-                    f"Duplicate upload for source '{source_id}' with checksum {checksum[:12]}."
+                    f"Duplicate upload for owner '{owner}', source '{source_id}' with checksum {checksum[:12]}."
                 )
 
         filename = source_path.name
-        version = self._versions.get(filename, 0) + 1
-        self._versions[filename] = version
+        ver_key = f"{owner}:{filename}"
+        version = self._versions.get(ver_key, 0) + 1
+        self._versions[ver_key] = version
 
         dataset_id = f"ds_{uuid.uuid4().hex[:8]}"
         dest_dir = self.storage_root / dataset_id / f"v{version}"
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_path = dest_dir / filename
         shutil.copy2(source_path, dest_path)
+        os.chmod(dest_path, 0o444)
 
         meta = DatasetMetadata(
             dataset_id=dataset_id,
@@ -90,5 +115,6 @@ class DatasetStorage:
             stored_path=dest_path,
         )
         self._by_checksum[key] = meta
+        self._save_index()
         return meta
 

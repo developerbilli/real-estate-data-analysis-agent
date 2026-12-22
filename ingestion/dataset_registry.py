@@ -19,6 +19,7 @@ class RelationshipValidationResult:
     valid: bool
     orphan_units: List[str] = field(default_factory=list)
     orphan_transactions: List[str] = field(default_factory=list)
+    missing_parent_datasets: List[str] = field(default_factory=list)
 
 
 class DatasetRegistry:
@@ -41,6 +42,12 @@ class DatasetRegistry:
     def validate_relationships(self) -> RelationshipValidationResult:
         orphan_units: List[str] = []
         orphan_transactions: List[str] = []
+        missing_parents: List[str] = []
+
+        if "units" in self._datasets and "projects" not in self._datasets:
+            missing_parents.append("projects")
+        if "transactions" in self._datasets and "units" not in self._datasets:
+            missing_parents.append("units")
 
         if "projects" in self._datasets and "units" in self._datasets:
             project_ids = {r.get("project_id") for r in self._datasets["projects"].data.rows}
@@ -55,8 +62,9 @@ class DatasetRegistry:
                     orphan_transactions.append(str(t.get("transaction_id")))
 
         return RelationshipValidationResult(
-            valid=(len(orphan_units) == 0 and len(orphan_transactions) == 0),
+            valid=(len(orphan_units) == 0 and len(orphan_transactions) == 0 and len(missing_parents) == 0),
             orphan_units=orphan_units,
             orphan_transactions=orphan_transactions,
+            missing_parent_datasets=missing_parents,
         )
 

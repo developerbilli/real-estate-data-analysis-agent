@@ -27,3 +27,12 @@ def test_ingestion_idempotency_policies(tmp_path: Path):
     assert m3.version == 2
     assert m3.dataset_id != m1.dataset_id
 
+    # Cross-owner isolation: bob uploading identical file gets his own dataset_id
+    m_bob = storage.store(src, ds, owner="bob", source_id="erp_feed", duplicate_policy="return_existing")
+    assert m_bob.dataset_id != m1.dataset_id
+
+    # Durable persistence across restart
+    storage_reloaded = DatasetStorage(tmp_path / "store")
+    m_bob_again = storage_reloaded.store(src, ds, owner="bob", source_id="erp_feed", duplicate_policy="return_existing")
+    assert m_bob_again.dataset_id == m_bob.dataset_id
+
