@@ -13,6 +13,7 @@ from ingestion.contracts import UnitRecordContract
 from ingestion.loader import DatasetLoader
 from insights.insight_agent import InsightAgent
 from insights.recommendation_engine import RecommendationEngine
+from intelligence.forecasting import forecast_inventory_depletion
 from metrics.calculator import MetricCalculator
 from planning.planner import AnalyticalPlanner
 from profiling.profiler import SchemaProfiler
@@ -149,6 +150,14 @@ class RealEstateWorkflowGraph:
             state.insights = [i.model_dump() for i in insights]
             recs = self.rec_engine.generate_recommendations(insights)
             state.recommendations = recs
+            avail_val = (metrics_map.get("available_units") or {}).get("value")
+            sold_val = (metrics_map.get("sold_units") or {}).get("value")
+            if avail_val is not None and sold_val is not None:
+                fc = forecast_inventory_depletion(
+                    available_units=int(avail_val),
+                    monthly_sales_velocity=max(1.0, float(sold_val)),
+                )
+                state.forecast_summary = fc.model_dump()
             state.completed_steps.append("insight_generation")
             self.tracer.record("insight_generation", "ok", t0)
             self.checkpointer.save(state)
