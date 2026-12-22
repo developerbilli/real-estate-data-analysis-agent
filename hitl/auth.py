@@ -112,15 +112,50 @@ def verify_jwt_token(token: str, secret: str = "") -> Tuple[str, str]:
     return user_id, role
 
 
+PBKDF2_ITERATIONS = 600_000  # OWASP 2023+ baseline for PBKDF2-HMAC-SHA256
+
+try:
+    from argon2 import PasswordHasher as _Argon2Hasher
+    from argon2.exceptions import VerifyMismatchError as _Argon2Mismatch
+    _ARGON2 = _Argon2Hasher()
+except ImportError:
+    _ARGON2 = None
+    _Argon2Mismatch = Exception
+
+
 def hash_password(password: str, salt: bytes = b"") -> str:
+    """Hash password with Argon2id when argon2-cffi is available, else PBKDF2-HMAC-SHA256 (600,000 iterations)."""
     if len(password) < 8 or len(password) > 128:
         raise ValueError("Password must be between 8 and 128 characters long.")
+    if _ARGON2 is not None and not salt:
+        return _ARGON2.hash(password)
     use_salt = salt or os.urandom(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), use_salt, 100_000)
-    return f"{use_salt.hex()}:{dk.hex()}"
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), use_salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${use_salt.hex()}${dk.hex()}"
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
+    """Verify Argon2id, versioned PBKDF2-HMAC-SHA256, or legacy 100,000-iteration PBKDF2 hashes."""
+    if not stored_hash or not password:
+        return False
+    if stored_hash.startswith("$argon2"):
+        if _ARGON2 is None:
+            return False
+        try:
+            return bool(_ARGON2.verify(stored_hash, password))
+        except (_Argon2Mismatch, ValueError):
+            return False
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        try:
+            _algo, iter_str, salt_hex, dk_hex = stored_hash.split("$", 3)
+            iters = int(iter_str)
+            if iters < 10_000 or iters > 5_000_000:
+                return False
+            expected = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), iters)
+            return hmac.compare_digest(expected.hex(), dk_hex)
+        except (ValueError, TypeError):
+            return False
+    # Backward-compatibility for legacy 100,000-iteration `<salt_hex>:<dk_hex>` hashes
     try:
         salt_hex, dk_hex = stored_hash.split(":", 1)
         expected = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 100_000)

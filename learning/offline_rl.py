@@ -849,14 +849,17 @@ class PolicyRegistry:
     ) -> CandidatePolicy:
         tkey = _normalize_policy_tenant(tenant_id)
         self._authorize_policy_scope(tkey, approver_role, actor_tenant_id)
-        entry = self.get_version(domain, version, tenant_id=tkey)
-        if not entry:
-            raise KeyError(f"Policy '{tkey}:{domain}:{version}' not found.")
-        if entry["status"] not in ("approved", "rolled_back"):
-            raise ValueError(f"Policy '{tkey}:{domain}:{version}' must be approved before activation (status='{entry['status']}').")
-
         ts = _utc_now_iso()
         with self._lock, sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT status, policy_json FROM policy_versions WHERE tenant_id = ? AND domain = ? AND version = ?",
+                (tkey, domain, version),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Policy '{tkey}:{domain}:{version}' not found.")
+            cur_status, policy_json = row
+            if cur_status not in ("approved", "rolled_back"):
+                raise ValueError(f"Policy '{tkey}:{domain}:{version}' must be approved before activation (status='{cur_status}').")
             conn.execute(
                 "UPDATE policy_versions SET status = 'rolled_back', updated_at = ? WHERE tenant_id = ? AND domain = ? AND status = 'active'",
                 (ts, tkey, domain),
@@ -870,7 +873,7 @@ class PolicyRegistry:
                 (tkey, domain, version, "activated", actor, "Promoted to active policy", ts),
             )
             conn.commit()
-        return entry["policy"]
+        return CandidatePolicy.model_validate_json(policy_json)
 
     def rollback_policy(
         self,

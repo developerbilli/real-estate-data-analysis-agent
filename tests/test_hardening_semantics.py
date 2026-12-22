@@ -110,10 +110,11 @@ def test_expanded_cleaning_pipeline_checks_duplicates_outliers_and_checksum():
         {"unit_id": "U3", "property_type": "res", "locality": "Bopal", "availability_status": "Available", "price": "not_a_price", "area_sqft": 1000},
         {"unit_id": "U4", "property_type": "res", "locality": "Bopal", "availability_status": "Available", "price": 6_000_000, "area_sqft": 1000, "available_units": 25, "total_units": 20},
         {"unit_id": "U5", "property_type": "res", "locality": "Bopal", "availability_status": "Available", "price": 50_000_000, "area_sqft": 1000},
+        {"unit_id": "U6", "property_type": "res", "locality": "Bopal", "availability_status": "Available", "price": 5_200_000, "area_sqft": 1000},
     ]
     res = run_cleaning_pipeline(raw)
     assert len(res.dataset_checksum) == 64
-    assert res.quality_summary["quarantined_count"] == 2
+    assert res.quality_summary["quarantined_count"] == 4  # U3, U4, exact dup U1, conflicting dup U2
     assert res.quality_summary["exact_duplicates"] == 1
     assert res.quality_summary["conflicting_duplicates"] == 1
     assert res.quality_summary["outlier_count"] == 1
@@ -365,3 +366,73 @@ def test_phase13_location_provenance_and_rule_based_metadata(tmp_path: Path):
     assert rec.provenance_locations["city"] == "line:3"
     assert rec.provenance_locations["total_units"] == "line:5"
     assert rec.starting_price_inr == 15_000_000.0
+
+
+def test_cleaning_dedup_nan_inf_and_apply_approved_fixes():
+    from data_prep.cleaning_pipeline import apply_approved_fixes
+
+    raw = [
+        {"unit_id": "U1", "availability_status": "pending_legal", "price": 5_000_000, "area_sqft": 1000},
+        {"unit_id": "U1", "availability_status": "pending_legal", "price": 5_000_000, "area_sqft": 1000},  # exact dup
+        {"unit_id": "U1", "availability_status": "Sold", "price": 6_000_000, "area_sqft": 1000},  # conflicting dup
+        {"unit_id": "U2", "availability_status": "Available", "price": float("nan"), "area_sqft": 1000},
+        {"unit_id": "U3", "availability_status": "Available", "price": 5_000_000, "area_sqft": 1000, "total_units": float("inf")},
+    ]
+    res = run_cleaning_pipeline(raw)
+    # Only the single canonical U1 row stays in cleaned_rows; duplicates + NaN + Inf are quarantined
+    assert len(res.cleaned_rows) == 1
+    assert res.cleaned_rows[0]["unit_id"] == "U1"
+    assert len(res.quarantined_rows) == 4
+    assert res.quality_summary["exact_duplicates"] == 1
+    assert res.quality_summary["conflicting_duplicates"] == 1
+    assert all("row_index" in t and "rule" in t and t["reversible"] is True for t in res.transformation_log)
+
+    # Human approves mapping unknown_availability_status -> 'Available'
+    status_fix = next(s for s in res.suggested_fixes if s["issue"] == "unknown_availability_status")
+    updated = apply_approved_fixes(
+        res,
+        approved_fix_ids=[status_fix["fix_id"]],
+        fix_values={status_fix["fix_id"]: "Available"},
+        approved_by="reviewer_alice",
+    )
+    assert updated.cleaned_rows[0]["availability_status"] == "Available"
+    assert updated.dataset_checksum != res.dataset_checksum
+    assert any(t.get("approved_by") == "reviewer_alice" for t in updated.transformation_log)
+
+
+def test_upload_endpoint_extracts_unstructured_document_isolated(tmp_path: Path, monkeypatch):
+    import io
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "DATASET_DB_PATH", tmp_path / "datasets.db")
+    monkeypatch.setattr(app_module, "UPLOAD_DIR", tmp_path / "uploads")
+    (tmp_path / "uploads").mkdir(parents=True, exist_ok=True)
+    app_module._init_dataset_db()
+    app_module._ensure_security_tables()
+
+    client = app_module.app.test_client()
+    client.post("/api/auth/register", json={"user_id": "doc_user", "password": "Password12345"})
+    tok = client.post("/api/auth/login", json={"user_id": "doc_user", "password": "Password12345"}).get_json()["access_token"]
+    hdr = {"Authorization": f"Bearer {tok}"}
+
+    content = (
+        b"Project: Emerald Heights\n"
+        b"Location: Surat, Gujarat\n"
+        b"3BHK starting at 1.1 Cr.\n"
+        b"Total units: 80\n"
+        b"Available units: 20\n"
+    )
+    res = client.post(
+        "/api/upload",
+        headers=hdr,
+        data={"file": (io.BytesIO(content), "emerald.txt")},
+        content_type="multipart/form-data",
+    )
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["kind"] == "unstructured_document"
+    rec = body["extracted_record"]
+    assert rec["project_name"] == "Emerald Heights"
+    assert rec["starting_price_inr"] == 11_000_000.0
+    assert rec["provenance_locations"]["project_name"] == "line:1"
+    assert rec["extraction_method"] == "rule_based_regex"

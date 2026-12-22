@@ -10,13 +10,14 @@ from typing import Dict, Any
 from flask import Flask, jsonify, render_template, request
 from werkzeug.utils import secure_filename
 
+from data_prep.unstructured_extractor import extract_project_from_file
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import UnauthorizedActionError
 from hitl.auth import create_jwt_token, get_jwt_secret, hash_password, verify_jwt_token, verify_password
 from learning.adaptive_controller import AdaptivePolicyController
 from learning.feedback_service import FeedbackLearningService
 from learning.offline_rl import PolicyRegistry
-from hitl.security import authorize_action, safe_upload_path
+from hitl.security import authorize_action, safe_upload_path, validate_archive_resource_limits
 from ingestion.storage import DatasetStorage
 from orchestration.checkpointing import DurableCheckpointer
 from orchestration.graph import RealEstateWorkflowGraph
@@ -257,14 +258,39 @@ def upload_dataset():
     if "file" not in request.files:
         return jsonify({"error": "No file provided."}), 400
     f = request.files["file"]
-    if not f.filename or not f.filename.lower().endswith((".csv", ".xlsx")):
-        return jsonify({"error": "Please upload a valid .csv or .xlsx file."}), 400
+    if not f.filename:
+        return jsonify({"error": "Please upload a valid .csv, .xlsx, .txt, .json, .pdf, or .docx file."}), 400
+    lower_name = f.filename.lower()
+    is_structured = lower_name.endswith((".csv", ".xlsx"))
+    is_unstructured = lower_name.endswith((".txt", ".json", ".pdf", ".docx"))
+    if not is_structured and not is_unstructured:
+        return jsonify({"error": "Please upload a valid .csv, .xlsx, .txt, .json, .pdf, or .docx file."}), 400
 
     dataset_id = f"ds_{uuid.uuid4().hex[:10]}"
     clean_name = secure_filename(f.filename)
     dest = safe_upload_path(UPLOAD_DIR, f"{dataset_id}_{clean_name}")
     f.save(dest)
+    if lower_name.endswith((".xlsx", ".docx")):
+        try:
+            validate_archive_resource_limits(dest)
+        except ValueError as exc:
+            dest.unlink(missing_ok=True)
+            return jsonify({"error": f"Upload rejected by resource limit check: {exc}"}), 400
     checksum = DatasetStorage.compute_checksum(dest)
+    if is_unstructured:
+        use_ocr = str(request.form.get("use_ocr", "false")).lower() == "true"
+        try:
+            extracted = extract_project_from_file(dest, use_ocr=use_ocr)
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            return jsonify({"error": f"Document extraction failed: {exc}"}), 400
+        return jsonify({
+            "document_id": dataset_id,
+            "filename": clean_name,
+            "checksum": checksum,
+            "kind": "unstructured_document",
+            "extracted_record": extracted.model_dump(),
+        })
     try:
         with sqlite3.connect(DATASET_DB_PATH) as conn:
             prev_ver = conn.execute(

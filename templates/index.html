@@ -144,6 +144,7 @@
         <input id="authPass" type="password" placeholder="Password (min 8 chars)" style="flex:1; padding:10px 14px; border:1px solid var(--border); border-radius:8px; font-size:0.95rem;" />
         <button onclick="loginUser()">Login</button>
         <button onclick="registerUser()" style="background:#374151;">Register</button>
+        <button onclick="logoutUser()" style="background:#6b7280;">Logout</button>
       </div>
       <div id="authMsg" style="font-size:0.85rem; margin-top:8px; color:var(--muted);"></div>
     </div>
@@ -162,7 +163,7 @@
       </div>
       <div class="upload-bar">
         <span>Use your own CSV dataset (optional):</span>
-        <input type="file" id="csvUpload" accept=".csv,.xlsx" onchange="uploadCSV()" />
+        <input type="file" id="csvUpload" accept=".csv,.xlsx,.txt,.json,.pdf,.docx" onchange="uploadCSV()" />
       </div>
     </div>
 
@@ -257,6 +258,23 @@
       } else {
         msg.textContent = data.error || "Login failed";
       }
+    }
+
+    async function logoutUser() {
+      if (authToken) {
+        try {
+          await fetch("/api/auth/logout", {
+            method: "POST",
+            headers: { "Authorization": `Bearer ${authToken}` }
+          });
+        } catch (_) {}
+      }
+      authToken = null;
+      authUser = null;
+      sessionStorage.removeItem("authToken");
+      sessionStorage.removeItem("authUser");
+      updateAuthUI();
+      document.getElementById("authMsg").textContent = "Signed out.";
     }
 
     function setQuestion(text) {

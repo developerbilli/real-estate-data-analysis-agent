@@ -121,6 +121,8 @@ def extract_structured_spans(path: Path, use_ocr: bool = False) -> tuple:
         return spans, warnings
 
     if suffix == ".docx":
+        from hitl.security import validate_archive_resource_limits
+        validate_archive_resource_limits(path)
         try:
             import docx  # python-docx
         except ImportError as exc:

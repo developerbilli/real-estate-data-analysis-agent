@@ -1,5 +1,6 @@
 """Controlled multi-agent workflow executing the 12-phase pipeline end-to-end."""
 
+import os
 import time
 from pathlib import Path
 from dataclasses import asdict
@@ -67,6 +68,7 @@ class RealEstateWorkflowGraph:
         requested_by: str = "agent",
         dataset_version: int = 1,
         business_objective: Optional[str] = None,
+        use_llm: Optional[bool] = None,
     ) -> AgentState:
         # Idempotency: if already completed, return persisted state without re-running
         existing = self.checkpointer.load(state.task_id)
@@ -232,7 +234,14 @@ class RealEstateWorkflowGraph:
             t0 = time.perf_counter()
             state.current_node = "insight_generation"
             metrics_map = {m["metric_name"]: m for m in state.metrics if "metric_name" in m}
-            insights = self.insight_agent.generate_insights(metrics=metrics_map, risks=state.risks, use_llm=False)
+            resolved_use_llm = (
+                os.getenv("ENABLE_LIVE_LLM", "false").lower() == "true"
+                if use_llm is None
+                else bool(use_llm)
+            )
+            insights = self.insight_agent.generate_insights(
+                metrics=metrics_map, risks=state.risks, use_llm=resolved_use_llm
+            )
             state.insights = [i.model_dump() for i in insights]
             recs = self.rec_engine.generate_recommendations(insights)
             resolved_objective = business_objective or str((state.analysis_plan or {}).get("intent") or "general_analysis")
