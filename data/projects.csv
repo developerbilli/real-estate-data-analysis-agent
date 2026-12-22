@@ -1,0 +1,31 @@
+project_id,project_name,developer_id,property_type,locality,city,project_status,launch_date,possession_date
+PRJ-001,Thaltej Residency 1,DEV-01,Residential,Thaltej,Ahmedabad,Upcoming,2025-06-01,2024-01-01
+PRJ-002,Thaltej Residency 2,DEV-05,Residential,Thaltej,Ahmedabad,Active,2023-04-01,2025-01-01
+PRJ-003,Thaltej Residency 3,DEV-02,Residential,Thaltej,Ahmedabad,Completed,2023-08-01,2026-09-01
+PRJ-004,Gota Residency 4,DEV-05,Residential,Gota,Ahmedabad,Upcoming,2022-11-01,2025-10-01
+PRJ-005,Prahlad Nagar Residency 5,DEV-02,Residential,Prahlad Nagar,Ahmedabad,Completed,2022-12-01,2024-06-01
+PRJ-006,Thaltej Residency 6,DEV-05,Residential,Thaltej,Ahmedabad,Active,2022-04-01,2025-04-01
+PRJ-007,Satellite Residency 7,DEV-02,Residential,Satellite,Ahmedabad,Upcoming,2023-12-01,2025-04-01
+PRJ-008,Satellite Residency 8,DEV-05,Residential,Satellite,Ahmedabad,Completed,2023-06-01,2026-03-01
+PRJ-009,Bopal Residency 9,DEV-03,Residential,Bopal,Ahmedabad,Active,2024-09-01,2027-01-01
+PRJ-010,Satellite Residency 10,DEV-04,Residential,Satellite,Ahmedabad,Active,2024-03-01,2026-03-01
+PRJ-011,SG Highway Residency 11,DEV-03,Residential,SG Highway,Ahmedabad,Upcoming,2024-11-01,2027-08-01
+PRJ-012,Thaltej Residency 12,DEV-03,Residential,Thaltej,Ahmedabad,Active,2023-04-01,2026-08-01
+PRJ-013,SG Highway Residency 13,DEV-05,Residential,SG Highway,Ahmedabad,Upcoming,2022-11-01,2024-11-01
+PRJ-014,Satellite Residency 14,DEV-03,Residential,Satellite,Ahmedabad,Completed,2022-12-01,2025-03-01
+PRJ-015,Satellite Residency 15,DEV-01,Residential,Satellite,Ahmedabad,Active,2024-07-01,2026-08-01
+PRJ-016,Thaltej Residency 16,DEV-01,Residential,Thaltej,Ahmedabad,Active,2023-02-01,2025-06-01
+PRJ-017,Thaltej Residency 17,DEV-03,Residential,Thaltej,Ahmedabad,Upcoming,2023-06-01,2026-06-01
+PRJ-018,SG Highway Residency 18,DEV-04,Residential,SG Highway,Ahmedabad,Upcoming,2023-09-01,2025-09-01
+PRJ-019,Bopal Residency 19,DEV-01,Residential,Bopal,Ahmedabad,Active,2022-04-01,2024-12-01
+PRJ-020,Bopal Residency 20,DEV-05,Residential,Bopal,Ahmedabad,Completed,2024-05-01,2026-02-01
+PRJ-021,SG Highway Square 21,DEV-01,Commercial,SG Highway,Ahmedabad,Active,2022-03-01,2025-11-01
+PRJ-022,SG Highway Square 22,DEV-03,Commercial,SG Highway,Ahmedabad,Completed,2024-02-01,2027-12-01
+PRJ-023,Satellite Square 23,DEV-05,Commercial,Satellite,Ahmedabad,Active,2023-12-01,2025-12-01
+PRJ-024,Satellite Square 24,DEV-05,Commercial,Satellite,Ahmedabad,Active,2024-03-01,2026-11-01
+PRJ-025,SG Highway Square 25,DEV-05,Commercial,SG Highway,Ahmedabad,Active,2024-03-01,2026-02-01
+PRJ-026,Thaltej Square 26,DEV-03,Commercial,Thaltej,Ahmedabad,Active,2024-07-01,2027-06-01
+PRJ-027,Bopal Square 27,DEV-02,Commercial,Bopal,Ahmedabad,Completed,2023-12-01,2025-08-01
+PRJ-028,SG Highway Square 28,DEV-01,Commercial,SG Highway,Ahmedabad,Active,2024-02-01,2027-09-01
+PRJ-029,SG Highway Square 29,DEV-04,Commercial,SG Highway,Ahmedabad,Upcoming,2023-09-01,2025-08-01
+PRJ-030,Thaltej Square 30,DEV-04,Commercial,Thaltej,Ahmedabad,Active,2024-03-01,2027-03-01

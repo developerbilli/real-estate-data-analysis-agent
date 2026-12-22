@@ -1,0 +1,77 @@
+"""Unified deterministic metric calculator with full provenance."""
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from .inventory_metrics import compute_inventory_summary
+from .metric_registry import METRIC_REGISTRY, MetricResult
+from .pricing_metrics import compute_pricing_summary
+from .sales_metrics import compute_monthly_sales_and_price_growth, compute_sales_absorption_rate
+
+
+class MetricCalculator:
+    """Computes registered real estate KPIs deterministically with MetricResult provenance."""
+
+    def compute_metric(
+        self,
+        metric_name: str,
+        dataset_id: str,
+        unit_rows: List[Dict[str, Any]],
+        transaction_rows: Optional[List[Dict[str, Any]]] = None,
+        filters_applied: Optional[Dict[str, Any]] = None,
+    ) -> MetricResult:
+        if metric_name not in METRIC_REGISTRY:
+            raise KeyError(f"Metric '{metric_name}' is not in METRIC_REGISTRY.")
+
+        meta = METRIC_REGISTRY[metric_name]
+        now = datetime.now(timezone.utc).isoformat()
+        filters = filters_applied or {}
+        limitations: List[str] = []
+
+        value: Optional[float] = None
+        status = "ok"
+        source_columns: List[str] = []
+
+        if metric_name in ("total_units", "available_units", "sold_units", "unsold_units"):
+            inv = compute_inventory_summary(unit_rows)
+            value = float(inv[metric_name])
+            source_columns = ["unit_id", "availability_status"]
+            if inv["duplicates_removed"] > 0:
+                limitations.append(f"Removed {inv['duplicates_removed']} duplicate unit_id(s).")
+
+        elif metric_name in ("avg_price", "median_price", "min_price", "max_price", "avg_price_per_sqft"):
+            pr = compute_pricing_summary(unit_rows)
+            value = pr[metric_name]
+            source_columns = ["unit_id", "price", "area_sqft"]
+            if value is None:
+                status = "insufficient_data"
+
+        elif metric_name == "sales_absorption_rate":
+            inv = compute_inventory_summary(unit_rows)
+            value = compute_sales_absorption_rate(inv["sold_units"], float(inv["available_units"]))
+            source_columns = ["unit_id", "availability_status"]
+            if value is None:
+                status = "invalid_denominator"
+                limitations.append("Available inventory denominator is zero.")
+
+        elif metric_name in ("mom_price_change_pct", "monthly_sales_growth_pct"):
+            ts = compute_monthly_sales_and_price_growth(transaction_rows or [])
+            value = ts[metric_name]
+            source_columns = ["transaction_id", "transaction_date", "transaction_price"]
+            if value is None:
+                status = "insufficient_data"
+                limitations.append("Requires at least 2 distinct months of transaction data.")
+
+        return MetricResult(
+            metric_name=metric_name,
+            value=value,
+            unit=meta["unit"],
+            formula=meta["formula"],
+            dataset_id=dataset_id,
+            source_columns=source_columns,
+            filters_applied=filters,
+            calculation_timestamp=now,
+            status=status,
+            limitations=limitations,
+        )
+

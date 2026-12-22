@@ -1,0 +1,11 @@
+version: "3.9"
+services:
+  real-estate-agent:
+    build: .
+    ports:
+      - "5050:5050"
+    environment:
+      - OLLAMA_MODEL=qwen2.5:7b
+    volumes:
+      - ./data:/app/data
+

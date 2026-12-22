@@ -1,0 +1,54 @@
+"""Unit tests for Phase 5 deterministic metrics engine."""
+
+from metrics.calculator import MetricCalculator
+from metrics.inventory_metrics import compute_area_wise_inventory, compute_inventory_summary
+from metrics.metric_registry import list_metrics_by_category
+from metrics.pricing_metrics import compute_pricing_summary
+from metrics.sales_metrics import compute_sales_absorption_rate, compute_sales_by_dimension
+
+
+def test_metric_registry_categories():
+    cats = list_metrics_by_category()
+    assert "Inventory" in cats
+    assert "Pricing" in cats
+    assert "Time-series" in cats
+
+
+def test_inventory_deduplication_and_unsold_definition():
+    units = [
+        {"unit_id": "U1", "project_id": "P1", "availability_status": "Available"},
+        {"unit_id": "U1", "project_id": "P1", "availability_status": "Available"},  # duplicate
+        {"unit_id": "U2", "project_id": "P1", "availability_status": "Sold"},
+        {"unit_id": "U3", "project_id": "P1", "availability_status": "Reserved"},
+    ]
+    inv = compute_inventory_summary(units)
+    assert inv["total_units"] == 3
+    assert inv["available_units"] == 1
+    assert inv["sold_units"] == 1
+    assert inv["unsold_units"] == 2  # Available + Reserved
+    assert inv["duplicates_removed"] == 1
+
+
+def test_pricing_and_zero_denominator_safety():
+    units = [
+        {"unit_id": "U1", "price": 5_000_000, "area_sqft": 1000},
+        {"unit_id": "U2", "price": 7_000_000, "area_sqft": 1000},
+    ]
+    pr = compute_pricing_summary(units)
+    assert pr["avg_price"] == 6_000_000.0
+    assert pr["avg_price_per_sqft"] == 6000.0
+    assert compute_sales_absorption_rate(10, 0) is None
+
+
+def test_calculator_provenance():
+    units = [
+        {"unit_id": "U1", "availability_status": "Available", "price": 5_000_000, "area_sqft": 1000},
+        {"unit_id": "U2", "availability_status": "Sold", "price": 7_000_000, "area_sqft": 1000},
+    ]
+    calc = MetricCalculator()
+    res = calc.compute_metric("avg_price_per_sqft", dataset_id="ds_test_v1", unit_rows=units)
+    assert res.value == 6000.0
+    assert res.dataset_id == "ds_test_v1"
+    assert res.status == "ok"
+    assert "price" in res.source_columns
+

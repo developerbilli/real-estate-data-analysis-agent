@@ -1,0 +1,59 @@
+"""Tests for Phase 10 (HITL & Approval) and Phase 11 (Orchestration & Checkpointing)."""
+
+from pathlib import Path
+import pytest
+
+from hitl.approval_manager import ApprovalManager, ApprovalRequest
+from hitl.approval_policy import UnauthorizedActionError
+from hitl.feedback import FeedbackStore
+from orchestration.checkpointing import DurableCheckpointer
+from orchestration.graph import RealEstateWorkflowGraph
+from orchestration.state import AgentState
+
+
+def test_backend_approval_enforcement_and_audit():
+    mgr = ApprovalManager()
+    with pytest.raises(UnauthorizedActionError):
+        mgr.enforce("final_report_publication", approval_id=None)
+
+    mgr.create_request(
+        ApprovalRequest(
+            approval_id="app_1",
+            action="final_report_publication",
+            reason="Policy",
+            impact="High",
+        )
+    )
+    with pytest.raises(UnauthorizedActionError):
+        mgr.enforce("final_report_publication", approval_id="app_1")
+
+    mgr.decide("app_1", "approved", decided_by="director")
+    mgr.enforce("final_report_publication", approval_id="app_1")
+    assert len(mgr.get_audit_log()) == 1
+
+    fb = FeedbackStore()
+    rec = fb.record("task_1", "approved", "Verified", {"threshold": 0.7}, {"threshold": 0.75})
+    assert rec.analysis_id == "task_1"
+
+
+def test_workflow_pause_resume_and_idempotency(tmp_path: Path):
+    cp = DurableCheckpointer(tmp_path / "checkpoints")
+    mgr = ApprovalManager()
+    graph = RealEstateWorkflowGraph(checkpointer=cp, approval_manager=mgr)
+
+    state = AgentState(task_id="task_100", dataset_ids=["ds_1"], user_query="Compare areas")
+    paused = graph.run(state, require_final_approval=True)
+    assert paused.execution_status == "paused"
+    assert paused.current_node == "human_approval"
+
+    # Human approves
+    mgr.decide(paused.pending_approval_id, "approved", decided_by="analyst")
+    completed = graph.resume("task_100")
+    assert completed.execution_status == "completed"
+    assert completed.final_report["status"] == "published"
+
+    # Idempotency: re-running completed task returns persisted state without duplicating steps
+    rerun = graph.run(state, require_final_approval=True)
+    assert rerun.execution_status == "completed"
+    assert len(graph.tracer.get_history()) >= 2
+
