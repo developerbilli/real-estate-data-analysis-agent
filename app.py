@@ -2,6 +2,7 @@
 
 import hashlib
 import sqlite3
+import time
 import uuid
 from pathlib import Path
 from typing import Dict, Any
@@ -14,6 +15,7 @@ from hitl.auth import get_jwt_secret, verify_jwt_token
 from hitl.security import authorize_action, safe_upload_path
 from orchestration.checkpointing import DurableCheckpointer
 from orchestration.graph import RealEstateWorkflowGraph
+from orchestration.scalability import ConcurrencyLimitError, UserConcurrencyLimiter
 from orchestration.state import AgentState
 
 app = Flask(__name__)
@@ -53,6 +55,18 @@ workflow_graph = RealEstateWorkflowGraph(
     checkpointer=DurableCheckpointer(BASE_DIR / "data" / "checkpoints"),
     approval_manager=ApprovalManager(storage_path=BASE_DIR / "data" / "checkpoints" / "approvals.json"),
 )
+concurrency_limiter = UserConcurrencyLimiter(max_concurrent_per_user=4)
+_RATE_WINDOW: Dict[str, list] = {}
+MAX_REQUESTS_PER_MINUTE = 30
+
+
+def _check_rate_limit(user_id: str) -> None:
+    now = time.time()
+    recent = [t for t in _RATE_WINDOW.get(user_id, []) if now - t < 60.0]
+    if len(recent) >= MAX_REQUESTS_PER_MINUTE:
+        raise RuntimeError("Rate limit exceeded. Try again later.")
+    recent.append(now)
+    _RATE_WINDOW[user_id] = recent
 
 
 def _require_authenticated_user():
@@ -102,10 +116,13 @@ def upload_dataset():
     try:
         user_id, role = _require_authenticated_user()
         authorize_action(role=role, action="upload_dataset", dataset_owner=user_id, actor=user_id)
+        _check_rate_limit(user_id)
     except PermissionError as exc:
         return jsonify({"error": str(exc)}), 401
     except UnauthorizedActionError as exc:
         return jsonify({"error": str(exc)}), 403
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 429
 
     if "file" not in request.files:
         return jsonify({"error": "No file provided."}), 400
@@ -150,11 +167,20 @@ def analyze():
     except (PermissionError, UnauthorizedActionError) as exc:
         return jsonify({"error": str(exc)}), 403
 
+    try:
+        _check_rate_limit(user_id)
+        concurrency_limiter.acquire(user_id)
+    except (RuntimeError, ConcurrencyLimitError) as exc:
+        return jsonify({"error": str(exc)}), 429
+
     task_hash = hashlib.sha256(f"{user_id}:{dataset_id}:{question}".encode("utf-8")).hexdigest()[:16]
-    wf_state = workflow_graph.run(
-        AgentState(task_id=f"web_{task_hash}", dataset_ids=[dataset_id], user_query=question),
-        dataset_path=dataset_path,
-    )
+    try:
+        wf_state = workflow_graph.run(
+            AgentState(task_id=f"web_{task_hash}", dataset_ids=[dataset_id], user_query=question),
+            dataset_path=dataset_path,
+        )
+    finally:
+        concurrency_limiter.release(user_id)
     vr = wf_state.verification_result or {"passed": False, "failed_layers": [], "issues": []}
     return jsonify({
         "question": wf_state.user_query,
