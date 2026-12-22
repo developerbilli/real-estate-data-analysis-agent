@@ -42,8 +42,11 @@ def test_workflow_pause_resume_and_idempotency(tmp_path: Path):
     mgr = ApprovalManager()
     graph = RealEstateWorkflowGraph(checkpointer=cp, approval_manager=mgr)
 
+    unit_csv = tmp_path / "units.csv"
+    unit_csv.write_text("unit_id,project_id,availability_status,price,area_sqft\nU1,P1,Available,5000000,1000\n", encoding="utf-8")
+
     state = AgentState(task_id="task_100", dataset_ids=["ds_1"], user_query="Compare areas")
-    paused = graph.run(state, require_final_approval=True)
+    paused = graph.run(state, dataset_path=unit_csv, require_final_approval=True)
     assert paused.execution_status == "paused"
     assert paused.current_node == "human_approval"
 
@@ -63,9 +66,12 @@ def test_approval_survives_process_restart(tmp_path: Path):
     cp_dir = tmp_path / "checkpoints"
     app_file = tmp_path / "approvals.json"
 
+    unit_csv = tmp_path / "units_restart.csv"
+    unit_csv.write_text("unit_id,project_id,availability_status,price,area_sqft\nU1,P1,Available,5000000,1000\n", encoding="utf-8")
+
     mgr1 = ApprovalManager(storage_path=app_file)
     graph1 = RealEstateWorkflowGraph(checkpointer=DurableCheckpointer(cp_dir), approval_manager=mgr1)
-    paused = graph1.run(AgentState(task_id="task_restart", dataset_ids=["ds_1"], user_query="Test"), require_final_approval=True)
+    paused = graph1.run(AgentState(task_id="task_restart", dataset_ids=["ds_1"], user_query="Test"), dataset_path=unit_csv, require_final_approval=True)
     assert paused.execution_status == "paused"
 
     mgr1.decide(paused.pending_approval_id, "approved", create_jwt_token("admin_1", role="admin"))
