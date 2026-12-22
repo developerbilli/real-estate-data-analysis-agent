@@ -198,6 +198,11 @@ class ApprovalManager:
             raise UnauthorizedActionError(
                 f"Approval '{approval_id}' was issued for '{req.action}', not '{action}'."
             )
+        if action in ("final_report_publication", "material_data_cleaning"):
+            if not req.dataset_id or req.dataset_version is None or not req.request_id:
+                raise UnauthorizedActionError(
+                    f"Approval '{approval_id}' for '{action}' is missing mandatory dataset/request bindings."
+                )
         if req.dataset_id is not None and dataset_id is not None and req.dataset_id != dataset_id:
             raise UnauthorizedActionError(
                 f"Approval '{approval_id}' bound to dataset '{req.dataset_id}', not '{dataset_id}'."

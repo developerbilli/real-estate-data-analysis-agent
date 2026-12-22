@@ -23,6 +23,9 @@ def test_backend_approval_enforcement_and_audit():
             action="final_report_publication",
             reason="Policy",
             impact="High",
+            dataset_id="ds_1",
+            dataset_version=1,
+            request_id="req_1",
         )
     )
     with pytest.raises(UnauthorizedActionError):
