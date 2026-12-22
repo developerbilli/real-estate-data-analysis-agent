@@ -2,16 +2,14 @@
 
 from typing import Any, Dict, List, Optional
 
+from metrics.metric_validator import deduplicate_with_conflict_check
+
 
 def recalculate_avg_price(unit_rows: List[Dict[str, Any]]) -> Optional[float]:
-    """Independent path to recompute average unit price, deduplicating by unit_id."""
-    seen = set()
+    """Independent path to recompute average unit price, quarantining conflicting duplicates."""
+    unique_units = deduplicate_with_conflict_check(unit_rows, "unit_id")["unique_rows"]
     prices: List[float] = []
-    for u in unit_rows:
-        uid = str(u.get("unit_id", "")).strip()
-        if not uid or uid in seen:
-            continue
-        seen.add(uid)
+    for u in unique_units:
         try:
             p = float(u.get("price", 0))
             if p > 0:

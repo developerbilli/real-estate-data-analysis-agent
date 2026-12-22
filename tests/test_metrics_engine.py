@@ -5,6 +5,7 @@ import pytest
 from metrics.calculator import MetricCalculator
 from metrics.inventory_metrics import compute_area_wise_inventory, compute_inventory_summary
 from metrics.metric_registry import list_metrics_by_category
+from metrics.metric_validator import deduplicate_with_conflict_check
 from metrics.pricing_metrics import compute_pricing_summary
 from metrics.sales_metrics import (
     compute_monthly_sales_and_price_growth,
@@ -113,4 +114,17 @@ def test_mom_rejects_non_consecutive_months():
     ]
     res_ok = compute_monthly_sales_and_price_growth(txns_ok)
     assert res_ok["mom_price_change_pct"] == 10.0
+
+
+def test_conflicting_duplicate_unit_ids_quarantined():
+    rows = [
+        {"unit_id": "U1", "availability_status": "Available"},
+        {"unit_id": "U1", "availability_status": "Sold"},
+        {"unit_id": "U2", "availability_status": "Available"},
+        {"unit_id": "U2", "availability_status": "Available"},  # exact duplicate
+    ]
+    res = deduplicate_with_conflict_check(rows, "unit_id")
+    assert res["conflicting_ids"] == ["U1"]
+    assert res["exact_duplicates_removed"] == 1
+    assert [r["unit_id"] for r in res["unique_rows"]] == ["U2"]
 
