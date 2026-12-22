@@ -55,6 +55,15 @@ def compute_sales_by_dimension(
     return {k: {"sales_count": int(v["sales_count"]), "sales_value": round(v["sales_value"], 2)} for k, v in agg.items()}
 
 
+def _is_consecutive_month(prev_ym: str, curr_ym: str) -> bool:
+    try:
+        py, pm = int(prev_ym[:4]), int(prev_ym[5:7])
+        cy, cm = int(curr_ym[:4]), int(curr_ym[5:7])
+        return (cy * 12 + cm) - (py * 12 + pm) == 1
+    except (ValueError, IndexError):
+        return False
+
+
 def compute_monthly_sales_and_price_growth(transaction_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     unique_txns, _ = deduplicate_by_id(transaction_rows, "transaction_id")
     by_month: Dict[str, List[float]] = defaultdict(list)
@@ -76,6 +85,13 @@ def compute_monthly_sales_and_price_growth(transaction_rows: List[Dict[str, Any]
         return {"mom_price_change_pct": None, "monthly_sales_growth_pct": None, "months_analyzed": months}
 
     prev_m, curr_m = months[-2], months[-1]
+    if not _is_consecutive_month(prev_m, curr_m):
+        return {
+            "mom_price_change_pct": None,
+            "monthly_sales_growth_pct": None,
+            "months_analyzed": [prev_m, curr_m],
+            "limitation": f"Non-consecutive months ({prev_m} -> {curr_m}); true MoM unavailable.",
+        }
     prev_avg = sum(by_month[prev_m]) / len(by_month[prev_m])
     curr_avg = sum(by_month[curr_m]) / len(by_month[curr_m])
 

@@ -7,6 +7,7 @@ from metrics.inventory_metrics import compute_area_wise_inventory, compute_inven
 from metrics.metric_registry import list_metrics_by_category
 from metrics.pricing_metrics import compute_pricing_summary
 from metrics.sales_metrics import (
+    compute_monthly_sales_and_price_growth,
     compute_period_absorption_rate,
     compute_sales_absorption_rate,
     compute_sales_by_dimension,
@@ -95,4 +96,21 @@ def test_time_defined_period_absorption_rate():
         ending_available_inventory=20,
     )
     assert rate == 10.0  # 2 units sold in Q1 / 20 avg available * 100
+
+
+def test_mom_rejects_non_consecutive_months():
+    txns_gap = [
+        {"transaction_id": "T1", "transaction_date": "2026-01-10", "transaction_price": 5_000_000},
+        {"transaction_id": "T2", "transaction_date": "2026-03-10", "transaction_price": 6_000_000},
+    ]
+    res_gap = compute_monthly_sales_and_price_growth(txns_gap)
+    assert res_gap["mom_price_change_pct"] is None
+    assert "Non-consecutive" in res_gap["limitation"]
+
+    txns_ok = [
+        {"transaction_id": "T1", "transaction_date": "2026-01-10", "transaction_price": 5_000_000},
+        {"transaction_id": "T2", "transaction_date": "2026-02-10", "transaction_price": 5_500_000},
+    ]
+    res_ok = compute_monthly_sales_and_price_growth(txns_ok)
+    assert res_ok["mom_price_change_pct"] == 10.0
 
