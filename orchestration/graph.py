@@ -129,7 +129,6 @@ class RealEstateWorkflowGraph:
                 dataset_id=state.dataset_ids[0] if state.dataset_ids else None,
                 dataset_version=1,
                 request_id=state.task_id,
-                requested_by=requested_by,
             )
             state.pending_approval_id = req.approval_id
             state.current_node = "human_approval"
@@ -178,7 +177,6 @@ class RealEstateWorkflowGraph:
                 dataset_id=state.dataset_ids[0] if state.dataset_ids else None,
                 dataset_version=1,
                 request_id=state.task_id,
-                requested_by=requested_by,
             )
 
         state.current_node = "report_generation"
