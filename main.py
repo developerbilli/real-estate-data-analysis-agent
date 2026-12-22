@@ -1,46 +1,22 @@
-"""CLI entrypoint for the Real Estate Market Intelligence & Inventory Analysis Agent."""
+"""CLI entrypoint using the canonical RealEstateWorkflowGraph pipeline."""
 
 import argparse
+import hashlib
 from pathlib import Path
 
-from agents.orchestrator import RealEstateOrchestrator
+from hitl.approval_manager import ApprovalManager
+from orchestration.checkpointing import DurableCheckpointer
+from orchestration.graph import RealEstateWorkflowGraph
+from orchestration.state import AgentState
 
-DEFAULT_DATASET = Path(__file__).parent / "data" / "real_estate_inventory.csv"
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_DATASET = BASE_DIR / "data" / "units.csv"
 
 DEMO_QUESTIONS = [
     "How many residential and commercial projects are currently available?",
     "Which areas have the highest property prices?",
     "Compare residential and commercial properties.",
-    "Show me properties available under ₹50 lakh.",
-    "Which area should we focus on if we want to launch a new residential project?",
 ]
-
-
-def print_report(report) -> None:
-    print("=" * 72)
-    print(f"QUESTION: {report.question}")
-    print(f"PLAN: {' -> '.join(report.plan)}")
-    print("-" * 72)
-    print("INSIGHTS:")
-    for item in report.insights:
-        print(f"  - {item}")
-    if report.risks:
-        print("\nRISKS:")
-        for r in report.risks:
-            print(f"  ! {r}")
-    if report.recommendations:
-        print("\nRECOMMENDATIONS:")
-        for rec in report.recommendations:
-            print(f"  * {rec}")
-    if report.human_review_items:
-        print(f"\nHUMAN REVIEW REQUIRED ({len(report.human_review_items)} items):")
-        for h in report.human_review_items:
-            print(f"  [?] {h.anomaly_type}: {h.description} -> {h.suggested_action}")
-    print(
-        f"\nVERIFICATION: {'PASSED' if report.verification.passed else 'FAILED'} "
-        f"(checks: {', '.join(report.verification.checks_run)})"
-    )
-    print("=" * 72)
 
 
 def main() -> None:
@@ -49,13 +25,16 @@ def main() -> None:
     parser.add_argument("--question", type=str, help="Single business question to answer")
     args = parser.parse_args()
 
-    orchestrator = RealEstateOrchestrator()
+    graph = RealEstateWorkflowGraph(
+        checkpointer=DurableCheckpointer(BASE_DIR / "data" / "checkpoints"),
+        approval_manager=ApprovalManager(storage_path=BASE_DIR / "data" / "checkpoints" / "approvals.json"),
+    )
     questions = [args.question] if args.question else DEMO_QUESTIONS
     for q in questions:
-        report = orchestrator.answer_question(args.dataset, q)
-        print_report(report)
+        tid = f"cli_{hashlib.sha256(q.encode('utf-8')).hexdigest()[:12]}"
+        state = graph.run(AgentState(task_id=tid, dataset_ids=[args.dataset.name], user_query=q), dataset_path=args.dataset)
+        print(f"QUESTION: {q} | STATUS: {state.execution_status} | STEPS: {state.completed_steps}")
 
 
 if __name__ == "__main__":
     main()
-

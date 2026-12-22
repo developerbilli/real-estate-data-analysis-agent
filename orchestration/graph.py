@@ -8,8 +8,12 @@ from hitl.approval_manager import ApprovalManager
 from hitl.human_review import pause_for_human_review
 from ingestion.loader import DatasetLoader
 from insights.insight_agent import InsightAgent
+from insights.recommendation_engine import RecommendationEngine
 from metrics.calculator import MetricCalculator
+from planning.planner import AnalyticalPlanner
 from profiling.profiler import SchemaProfiler
+from profiling.quality_gate import DataQualityGate
+from risk.risk_scoring import RiskScorer
 from verification.layered_verifier import LayeredVerifier
 from .checkpointing import DurableCheckpointer
 from .routing import route_after_approval, route_after_verification
@@ -26,8 +30,12 @@ class RealEstateWorkflowGraph:
         self.tracer = WorkflowTracer()
         self.loader = DatasetLoader()
         self.profiler = SchemaProfiler()
+        self.quality_gate = DataQualityGate()
+        self.planner = AnalyticalPlanner()
         self.calculator = MetricCalculator()
+        self.risk_scorer = RiskScorer()
         self.insight_agent = InsightAgent()
+        self.rec_engine = RecommendationEngine()
         self.verifier = LayeredVerifier()
 
     def run(
@@ -59,9 +67,17 @@ class RealEstateWorkflowGraph:
         if "metrics_analysis" not in state.completed_steps and rows:
             t0 = time.perf_counter()
             state.current_node = "metrics_analysis"
+            plan, _, _ = self.planner.build_plan(state.user_query)
+            if plan:
+                state.analysis_plan = plan.model_dump()
             if "unit_id" in rows[0] and "availability_status" in rows[0]:
-                m_avg = self.calculator.compute_metric("avg_price", dataset_id=state.task_id, unit_rows=rows)
-                state.metrics = [m_avg.model_dump()]
+                computed = [
+                    self.calculator.compute_metric(m, dataset_id=state.task_id, unit_rows=rows).model_dump()
+                    for m in ("avg_price", "avg_price_per_sqft", "total_units", "available_units", "sold_units")
+                ]
+                state.metrics = computed
+                risks = self.risk_scorer.evaluate_location_risks(rows, rows)
+                state.risks = [r.model_dump() for r in risks]
             state.completed_steps.append("metrics_analysis")
             self.tracer.record("metrics_analysis", "ok", t0)
             self.checkpointer.save(state)
