@@ -17,6 +17,8 @@ class InsightAgent:
         self.ollama_url = ollama_url or os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
 
     def _call_ollama(self, prompt: str) -> Optional[str]:
+        if not self.ollama_url.startswith(("http://", "https://")):
+            raise ValueError("OLLAMA_URL must use http:// or https://")
         payload = json.dumps({"model": self.model, "prompt": prompt, "stream": False}).encode("utf-8")
         req = urllib.request.Request(
             self.ollama_url,
@@ -25,7 +27,7 @@ class InsightAgent:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=5) as resp:  # nosec B310
                 data = json.loads(resp.read().decode("utf-8"))
                 return data.get("response")
         except Exception:
