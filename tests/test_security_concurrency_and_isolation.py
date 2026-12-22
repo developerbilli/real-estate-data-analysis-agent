@@ -49,28 +49,33 @@ def test_archive_resource_limits_reject_malformed_and_zip_bombs(tmp_path: Path):
 
 
 def test_concurrent_policy_activation_and_rollback(tmp_path: Path):
+    from learning.offline_rl import split_decisions_grouped
+
     svc = FeedbackLearningService(records_db_path=tmp_path / "lr.db", policy_db_path=tmp_path / "lp.db")
     reg = PolicyRegistry(db_path=tmp_path / "reg.db")
-    for i in range(4):
-        db = svc.record_decision(
-            decision_id=f"b_{i}", dataset_version=1, business_objective="o",
-            domain="data_cleaning", context={"context_key": "o"},
-            selected_action={"cleaning_strategy": "drop"},
-            available_actions=["drop", "keep"], propensity=0.5,
-        )
-        svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
-        dg = svc.record_decision(
-            decision_id=f"g_{i}", dataset_version=1, business_objective="o",
-            domain="data_cleaning", context={"context_key": "o"},
-            selected_action={"cleaning_strategy": "keep"},
-            available_actions=["drop", "keep"], propensity=0.5,
-        )
-        svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
+    for ver in (1, 2):
+        for i in range(4):
+            db = svc.record_decision(
+                decision_id=f"b_v{ver}_{i}", dataset_version=ver, business_objective="o",
+                domain="data_cleaning", context={"context_key": "o"},
+                selected_action={"cleaning_strategy": "drop"},
+                available_actions=["drop", "keep"], propensity=0.5,
+            )
+            svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+            dg = svc.record_decision(
+                decision_id=f"g_v{ver}_{i}", dataset_version=ver, business_objective="o",
+                domain="data_cleaning", context={"context_key": "o"},
+                selected_action={"cleaning_strategy": "keep"},
+                available_actions=["drop", "keep"], propensity=0.5,
+            )
+            svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
     ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    train_ds, eval_ds = split_decisions_grouped(ds.decisions, train_ratio=0.5)
     base = CandidatePolicy(version="base", domain="data_cleaning", default_action="drop")
     for ver in ("v1", "v2", "v3"):
         pol = CandidatePolicy(version=ver, domain="data_cleaning", default_action="keep")
-        reg.register_candidate(pol, evaluate_policy_offline(pol, base, ds.decisions), actor="trainer")
+        ev = evaluate_policy_offline(pol, base, eval_ds, reward_model_decisions=train_ds)
+        reg.register_candidate(pol, ev, actor="trainer", evaluation_decisions=eval_ds)
         reg.approve_policy("data_cleaning", ver, approved_by="admin1", approver_role="admin")
 
     def _toggle(i: int) -> bool:

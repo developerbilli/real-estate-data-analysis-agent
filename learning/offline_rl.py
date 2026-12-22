@@ -1,5 +1,6 @@
 """Phase 17: Offline RL Dataset, Action/Reward Models, OPE (IPS/SNIPS/DM) & Versioned Policy Registry."""
 
+import hashlib
 import json
 import math
 import random
@@ -110,7 +111,15 @@ class OfflineEvaluationReport(BaseModel):
     snips_improvement_ci95_high: Optional[float] = None
     dm_improvement_ci95_low: Optional[float] = None
     dm_improvement_ci95_high: Optional[float] = None
+    reward_model_version: str = "empirical_mean_v1"
     reward_model_is_out_of_sample: bool = False
+    is_disjoint_evaluation: bool = False
+    decision_id_overlap_count: int = 0
+    dataset_version_overlap: List[int] = Field(default_factory=list)
+    evaluation_decision_ids: List[str] = Field(default_factory=list)
+    evaluation_dataset_checksum: str = ""
+    reward_model_dataset_checksum: str = ""
+    policy_version_evaluated: str = ""
     candidate_safety_violations: int
     baseline_safety_violations: int
     candidate_safety_violation_rate: float = 0.0
@@ -446,6 +455,35 @@ def _bootstrap_paired_ci95(
     )
 
 
+def _canonical_decisions_payload(decisions: Sequence[HistoricalDecision]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "decision_id": d.decision_id,
+            "dataset_version": d.dataset_version,
+            "tenant_id": d.tenant_id,
+            "domain": d.domain,
+            "context_key": d.context_key,
+            "available_actions": list(d.available_actions),
+            "logged_action": d.logged_action,
+            "logged_propensity": d.logged_propensity,
+            "reward": d.reward,
+            "hard_constraint_violated": d.hard_constraint_violated,
+            "verification_passed": d.verification_passed,
+            "policy_version": d.policy_version,
+        }
+        for d in sorted(decisions, key=lambda item: (item.dataset_version, item.decision_id))
+    ]
+
+
+def _canonical_payload_checksum(payload: Sequence[Dict[str, Any]]) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _canonical_decisions_checksum(decisions: Sequence[HistoricalDecision]) -> str:
+    return _canonical_payload_checksum(_canonical_decisions_payload(decisions))
+
+
 def evaluate_policy_offline(
     candidate: CandidatePolicy,
     baseline: CandidatePolicy,
@@ -455,11 +493,13 @@ def evaluate_policy_offline(
     min_sample_count: int = 5,
     max_safety_violation_rate: float = 0.0,
     reward_model_decisions: Optional[Sequence[HistoricalDecision]] = None,
-    require_positive_ci_lower_bound: bool = False,
+    reward_model_version: str = "empirical_mean_v1",
+    require_positive_ci_lower_bound: bool = True,
+    require_disjoint_dataset_versions: bool = True,
     available_actions: Optional[Sequence[str]] = None,
     n_bootstrap: int = 200,
 ) -> OfflineEvaluationReport:
-    """Compare candidate policy against baseline offline with CIs, holdout reward model, ESS & safety gates."""
+    """Compare candidate policy against baseline offline with disjoint holdout, CIs, ESS & safety gates."""
     domain_decisions = [d for d in decisions if d.domain == candidate.domain]
     warnings: List[str] = []
     block_reasons: List[str] = []
@@ -469,6 +509,8 @@ def evaluate_policy_offline(
             domain=candidate.domain,
             candidate_version=candidate.version,
             baseline_version=baseline.version,
+            policy_version_evaluated=candidate.version,
+            reward_model_version=reward_model_version,
             sample_count=0,
             ips_candidate=0.0,
             ips_baseline=0.0,
@@ -479,6 +521,8 @@ def evaluate_policy_offline(
             effective_sample_size=0.0,
             snips_improvement=0.0,
             dm_improvement=0.0,
+            reward_model_is_out_of_sample=False,
+            is_disjoint_evaluation=False,
             candidate_safety_violations=0,
             baseline_safety_violations=0,
             min_sample_count_passed=False,
@@ -491,6 +535,10 @@ def evaluate_policy_offline(
             warnings=["No historical decisions available for offline evaluation."],
         )
 
+    eval_ids = {d.decision_id for d in domain_decisions}
+    eval_versions = {d.dataset_version for d in domain_decisions}
+    eval_checksum = _canonical_decisions_checksum(domain_decisions)
+
     # Validate candidate policy actions against explicit or logged available_actions
     action_universe = list(available_actions) if available_actions else sorted(
         {a for d in domain_decisions for a in (d.available_actions or [d.logged_action])}
@@ -500,14 +548,54 @@ def evaluate_policy_offline(
         warnings.extend(action_issues)
         block_reasons.extend(action_issues)
 
-    # Fit DM reward model strictly from reward_model_decisions when supplied (prevents in-sample bias)
-    rm_is_oos = reward_model_decisions is not None
-    rm_source = [d for d in reward_model_decisions if d.domain == candidate.domain] if reward_model_decisions is not None else domain_decisions
-    if not rm_is_oos:
-        warnings.append("Reward model estimated in-sample on evaluation decisions; pass reward_model_decisions for unbiased DM.")
-    if not rm_source:
-        rm_source = domain_decisions
+    # Strictly require genuinely disjoint out-of-sample reward_model_decisions for promotion
+    if reward_model_decisions is None:
         rm_is_oos = False
+        rm_source = domain_decisions
+        rm_checksum = eval_checksum
+        id_overlap = sorted(eval_ids)
+        version_overlap = sorted(eval_versions)
+        is_disjoint = False
+        msg = (
+            "Reward model estimated in-sample (reward_model_decisions missing); "
+            "promotion requires genuinely disjoint training and evaluation decisions."
+        )
+        warnings.append(msg)
+        block_reasons.append(msg)
+    else:
+        rm_source = [d for d in reward_model_decisions if d.domain == candidate.domain]
+        if not rm_source:
+            rm_is_oos = False
+            rm_source = domain_decisions
+            rm_checksum = eval_checksum
+            id_overlap = sorted(eval_ids)
+            version_overlap = sorted(eval_versions)
+            is_disjoint = False
+            msg = (
+                "reward_model_decisions contained no records for this domain; "
+                "cannot perform out-of-sample evaluation."
+            )
+            warnings.append(msg)
+            block_reasons.append(msg)
+        else:
+            rm_is_oos = True
+            rm_checksum = _canonical_decisions_checksum(rm_source)
+            rm_ids = {d.decision_id for d in rm_source}
+            rm_versions = {d.dataset_version for d in rm_source}
+            id_overlap = sorted(eval_ids & rm_ids)
+            version_overlap = sorted(eval_versions & rm_versions)
+            id_disjoint = len(id_overlap) == 0
+            ver_disjoint = len(version_overlap) == 0
+            if not id_disjoint:
+                msg = f"Train/eval decision_id overlap detected ({len(id_overlap)} shared IDs); evaluation is not disjoint."
+                warnings.append(msg)
+                block_reasons.append(msg)
+            if not ver_disjoint:
+                msg = f"Train/eval dataset_version overlap detected ({version_overlap}); evaluation may leak dataset-level patterns."
+                warnings.append(msg)
+                if require_disjoint_dataset_versions:
+                    block_reasons.append(msg)
+            is_disjoint = id_disjoint and (ver_disjoint or not require_disjoint_dataset_versions)
 
     buckets: Dict[Tuple[str, str], List[float]] = {}
     for d in rm_source:
@@ -570,6 +658,8 @@ def evaluate_policy_offline(
 
     recommended = (
         not action_issues
+        and rm_is_oos
+        and is_disjoint
         and min_n_ok
         and ess_ok
         and safety_ok
@@ -580,6 +670,8 @@ def evaluate_policy_offline(
         domain=candidate.domain,
         candidate_version=candidate.version,
         baseline_version=baseline.version,
+        policy_version_evaluated=candidate.version,
+        reward_model_version=reward_model_version,
         sample_count=len(domain_decisions),
         ips_candidate=ips_c,
         ips_baseline=ips_b,
@@ -595,6 +687,12 @@ def evaluate_policy_offline(
         dm_improvement_ci95_low=d_ci_lo,
         dm_improvement_ci95_high=d_ci_hi,
         reward_model_is_out_of_sample=rm_is_oos,
+        is_disjoint_evaluation=is_disjoint,
+        decision_id_overlap_count=len(id_overlap),
+        dataset_version_overlap=version_overlap,
+        evaluation_decision_ids=sorted(eval_ids),
+        evaluation_dataset_checksum=eval_checksum,
+        reward_model_dataset_checksum=rm_checksum,
         candidate_safety_violations=viol_c,
         baseline_safety_violations=viol_b,
         candidate_safety_violation_rate=viol_rate,
@@ -614,12 +712,14 @@ def evaluate_policy_with_holdout(
     domain: str,
     version: str,
     baseline: CandidatePolicy,
-    split_mode: str = "temporal",  # temporal | grouped
+    split_mode: str = "grouped",  # grouped | temporal
     train_ratio: float = 0.7,
     min_ess: float = 3.0,
     min_sample_count: int = 5,
     max_safety_violation_rate: float = 0.0,
+    reward_model_version: str = "empirical_mean_v1",
     require_positive_ci_lower_bound: bool = True,
+    require_disjoint_dataset_versions: bool = True,
 ) -> Tuple[CandidatePolicy, OfflineEvaluationReport]:
     """Train candidate and DM reward model strictly on train split; evaluate on held-out eval split."""
     domain_ds = [d for d in decisions if d.domain == domain]
@@ -642,7 +742,9 @@ def evaluate_policy_with_holdout(
         min_sample_count=min_sample_count,
         max_safety_violation_rate=max_safety_violation_rate,
         reward_model_decisions=train_ds,
+        reward_model_version=reward_model_version,
         require_positive_ci_lower_bound=require_positive_ci_lower_bound,
+        require_disjoint_dataset_versions=require_disjoint_dataset_versions,
     )
     return candidate, report
 
@@ -673,6 +775,9 @@ class PolicyRegistry:
                     status TEXT NOT NULL,
                     policy_json TEXT NOT NULL,
                     evaluation_json TEXT,
+                    evaluation_dataset_json TEXT,
+                    evaluation_dataset_checksum TEXT,
+                    reward_model_version TEXT,
                     approved_by TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -694,10 +799,16 @@ class PolicyRegistry:
                 )
                 """
             )
-            # Safe migration for pre-existing tables without tenant_id
+            # Safe migration for pre-existing tables without tenant_id or evaluation snapshot columns
             pv_cols = {r[1] for r in conn.execute("PRAGMA table_info(policy_versions)").fetchall()}
             if "tenant_id" not in pv_cols:
                 conn.execute("ALTER TABLE policy_versions ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '__global__'")
+            if "evaluation_dataset_json" not in pv_cols:
+                conn.execute("ALTER TABLE policy_versions ADD COLUMN evaluation_dataset_json TEXT")
+            if "evaluation_dataset_checksum" not in pv_cols:
+                conn.execute("ALTER TABLE policy_versions ADD COLUMN evaluation_dataset_checksum TEXT")
+            if "reward_model_version" not in pv_cols:
+                conn.execute("ALTER TABLE policy_versions ADD COLUMN reward_model_version TEXT")
             al_cols = {r[1] for r in conn.execute("PRAGMA table_info(policy_audit_log)").fetchall()}
             if "tenant_id" not in al_cols:
                 conn.execute("ALTER TABLE policy_audit_log ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '__global__'")
@@ -729,21 +840,55 @@ class PolicyRegistry:
         evaluation: OfflineEvaluationReport,
         actor: str = "offline_trainer",
         tenant_id: Optional[str] = None,
+        evaluation_decisions: Optional[Sequence[HistoricalDecision]] = None,
     ) -> Dict[str, Any]:
         tkey = _normalize_policy_tenant(tenant_id)
         ts = _utc_now_iso()
+        eval_ds_json: Optional[str] = None
+        eval_ds_checksum: Optional[str] = evaluation.evaluation_dataset_checksum or None
+        if evaluation_decisions is not None:
+            domain_eval = [d for d in evaluation_decisions if d.domain == policy.domain]
+            payload = _canonical_decisions_payload(domain_eval)
+            computed_checksum = _canonical_payload_checksum(payload)
+            if evaluation.evaluation_dataset_checksum and computed_checksum != evaluation.evaluation_dataset_checksum:
+                raise ValueError(
+                    "Provided evaluation_decisions checksum does not match OfflineEvaluationReport.evaluation_dataset_checksum."
+                )
+            eval_ds_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            eval_ds_checksum = computed_checksum
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO policy_versions
-                (tenant_id, domain, version, status, policy_json, evaluation_json, approved_by, created_at, updated_at)
-                VALUES (?, ?, ?, 'candidate', ?, ?, NULL, ?, ?)
+                (tenant_id, domain, version, status, policy_json, evaluation_json,
+                 evaluation_dataset_json, evaluation_dataset_checksum, reward_model_version,
+                 approved_by, created_at, updated_at)
+                VALUES (?, ?, ?, 'candidate', ?, ?, ?, ?, ?, NULL, ?, ?)
                 """,
-                (tkey, policy.domain, policy.version, policy.model_dump_json(), evaluation.model_dump_json(), ts, ts),
+                (
+                    tkey,
+                    policy.domain,
+                    policy.version,
+                    policy.model_dump_json(),
+                    evaluation.model_dump_json(),
+                    eval_ds_json,
+                    eval_ds_checksum,
+                    evaluation.reward_model_version,
+                    ts,
+                    ts,
+                ),
             )
             conn.execute(
                 "INSERT INTO policy_audit_log (tenant_id, domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (tkey, policy.domain, policy.version, "registered", actor, f"snips_imp={evaluation.snips_improvement}", ts),
+                (
+                    tkey,
+                    policy.domain,
+                    policy.version,
+                    "registered",
+                    actor,
+                    f"snips_imp={evaluation.snips_improvement}; rm={evaluation.reward_model_version}; oos={evaluation.reward_model_is_out_of_sample}",
+                    ts,
+                ),
             )
             conn.commit()
         return self.get_version(policy.domain, policy.version, tenant_id=tkey)  # type: ignore[return-value]
@@ -758,7 +903,9 @@ class PolicyRegistry:
         with self._lock, sqlite3.connect(self.db_path) as conn:
             row = conn.execute(
                 """
-                SELECT tenant_id, domain, version, status, policy_json, evaluation_json, approved_by, created_at, updated_at
+                SELECT tenant_id, domain, version, status, policy_json, evaluation_json,
+                       evaluation_dataset_json, evaluation_dataset_checksum, reward_model_version,
+                       approved_by, created_at, updated_at
                 FROM policy_versions
                 WHERE tenant_id = ? AND domain = ? AND version = ?
                 """,
@@ -774,9 +921,12 @@ class PolicyRegistry:
             "status": row[3],
             "policy": CandidatePolicy.model_validate_json(row[4]),
             "evaluation": OfflineEvaluationReport.model_validate_json(row[5]) if row[5] else None,
-            "approved_by": row[6],
-            "created_at": row[7],
-            "updated_at": row[8],
+            "evaluation_dataset": json.loads(row[6]) if row[6] else None,
+            "evaluation_dataset_checksum": row[7],
+            "reward_model_version": row[8],
+            "approved_by": row[9],
+            "created_at": row[10],
+            "updated_at": row[11],
         }
 
     def get_active_policy(
@@ -862,11 +1012,56 @@ class PolicyRegistry:
         if reg_row and reg_row[0] == approved_by:
             raise PermissionError("Separation of duties violation: policy registrar cannot approve their own policy.")
         eval_rep: Optional[OfflineEvaluationReport] = entry["evaluation"]
-        if eval_rep is None or not eval_rep.passed_safety_gate:
+        if eval_rep is None or not eval_rep.passed_safety_gate or not eval_rep.safety_threshold_passed:
             raise ValueError(f"Policy '{tkey}:{domain}:{version}' failed safety gate and cannot be approved.")
+        if not eval_rep.reward_model_is_out_of_sample:
+            raise ValueError(
+                f"Policy '{tkey}:{domain}:{version}' used an in-sample reward model and cannot be approved."
+            )
+        if eval_rep.decision_id_overlap_count > 0:
+            raise ValueError(
+                f"Policy '{tkey}:{domain}:{version}' failed disjoint train/eval check "
+                f"(decision_id_overlap_count={eval_rep.decision_id_overlap_count}) and cannot be approved."
+            )
+        if eval_rep.dataset_version_overlap:
+            raise ValueError(
+                f"Policy '{tkey}:{domain}:{version}' has train/eval dataset_version overlap "
+                f"{eval_rep.dataset_version_overlap} and cannot be approved."
+            )
+        if not eval_rep.is_disjoint_evaluation:
+            raise ValueError(
+                f"Policy '{tkey}:{domain}:{version}' failed disjoint train/eval check and cannot be approved."
+            )
+        if not eval_rep.min_sample_count_passed:
+            raise ValueError(
+                f"Policy '{tkey}:{domain}:{version}' failed minimum sample count gate and cannot be approved."
+            )
+        if not eval_rep.min_ess_passed:
+            raise ValueError(
+                f"Policy '{tkey}:{domain}:{version}' failed minimum ESS gate and cannot be approved."
+            )
+        has_positive_ci = (
+            (eval_rep.snips_improvement_ci95_low is not None and eval_rep.snips_improvement_ci95_low > 0.0)
+            or (eval_rep.dm_improvement_ci95_low is not None and eval_rep.dm_improvement_ci95_low > 0.0)
+        )
+        if not eval_rep.ci_lower_bound_passed or not has_positive_ci:
+            raise ValueError(
+                f"Policy '{tkey}:{domain}:{version}' lacks a strictly positive 95% CI lower bound and cannot be approved."
+            )
         if not eval_rep.recommended_for_promotion:
             raise ValueError(
-                f"Policy '{tkey}:{domain}:{version}' did not outperform baseline offline and cannot be approved."
+                f"Policy '{tkey}:{domain}:{version}' did not meet promotion criteria and cannot be approved."
+            )
+        stored_ds = entry["evaluation_dataset"]
+        stored_checksum = entry["evaluation_dataset_checksum"]
+        if stored_ds is None or not stored_checksum or not eval_rep.evaluation_dataset_checksum:
+            raise ValueError(
+                f"Policy '{tkey}:{domain}:{version}' is missing a preserved evaluation dataset snapshot/checksum and cannot be approved."
+            )
+        recomputed_checksum = _canonical_payload_checksum(stored_ds)
+        if recomputed_checksum != stored_checksum or recomputed_checksum != eval_rep.evaluation_dataset_checksum:
+            raise ValueError(
+                f"Policy '{tkey}:{domain}:{version}' evaluation dataset checksum integrity check failed."
             )
 
         ts = _utc_now_iso()
@@ -877,7 +1072,15 @@ class PolicyRegistry:
             )
             conn.execute(
                 "INSERT INTO policy_audit_log (tenant_id, domain, version, action, actor, detail, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (tkey, domain, version, "approved", approved_by, f"role={approver_role}", ts),
+                (
+                    tkey,
+                    domain,
+                    version,
+                    "approved",
+                    approved_by,
+                    f"role={approver_role}; rm={eval_rep.reward_model_version}; eval_checksum={stored_checksum[:12]}",
+                    ts,
+                ),
             )
             conn.commit()
         return self.get_version(domain, version, tenant_id=tkey)  # type: ignore[return-value]

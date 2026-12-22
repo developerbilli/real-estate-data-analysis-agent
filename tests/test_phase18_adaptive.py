@@ -36,40 +36,44 @@ def test_adaptive_controller_uses_active_policy_and_falls_back_to_bandit(tmp_pat
     assert choice_fb["source"] == "bandit_fallback"
     assert choice_fb["selected_action"] in candidates
 
-    # Promote an approved safe policy v2
-    for i in range(4):
-        d_bad = svc.record_decision(
-            decision_id=f"bad_{i}",
-            dataset_version=1,
-            business_objective="inventory_risk",
-            domain="data_cleaning",
-            context={"context_key": "inventory_risk"},
-            selected_action={"cleaning_strategy": "drop_incomplete"},
-            available_actions=candidates,
-            propensity=0.5,
-            tenant_id="org_a",
-        )
-        svc.record_verification_outcome(d_bad.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+    # Promote an approved safe policy v2 using disjoint dataset versions (1=train, 2=eval)
+    for ver in (1, 2):
+        for i in range(4):
+            d_bad = svc.record_decision(
+                decision_id=f"bad_v{ver}_{i}",
+                dataset_version=ver,
+                business_objective="inventory_risk",
+                domain="data_cleaning",
+                context={"context_key": "inventory_risk"},
+                selected_action={"cleaning_strategy": "drop_incomplete"},
+                available_actions=candidates,
+                propensity=0.5,
+                tenant_id="org_a",
+            )
+            svc.record_verification_outcome(d_bad.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
 
-        d_ok = svc.record_decision(
-            decision_id=f"ok_{i}",
-            dataset_version=1,
-            business_objective="inventory_risk",
-            domain="data_cleaning",
-            context={"context_key": "inventory_risk"},
-            selected_action={"cleaning_strategy": "contract_validation_and_quarantine"},
-            available_actions=candidates,
-            propensity=0.5,
-            tenant_id="org_a",
-        )
-        svc.record_verification_outcome(d_ok.decision_id, passed=True, data_quality_score=0.95)
-        svc.record_business_outcome(d_ok.decision_id, observed=True, outcome_score=0.9)
+            d_ok = svc.record_decision(
+                decision_id=f"ok_v{ver}_{i}",
+                dataset_version=ver,
+                business_objective="inventory_risk",
+                domain="data_cleaning",
+                context={"context_key": "inventory_risk"},
+                selected_action={"cleaning_strategy": "contract_validation_and_quarantine"},
+                available_actions=candidates,
+                propensity=0.5,
+                tenant_id="org_a",
+            )
+            svc.record_verification_outcome(d_ok.decision_id, passed=True, data_quality_score=0.95)
+            svc.record_business_outcome(d_ok.decision_id, observed=True, outcome_score=0.9)
+
+    from learning.offline_rl import split_decisions_grouped
 
     ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    train_ds, eval_ds = split_decisions_grouped(ds.decisions, train_ratio=0.5)
     baseline = CandidatePolicy(version="base_v1", domain="data_cleaning", default_action="drop_incomplete")
-    cand_v2 = train_offline_policy(ds.decisions, "data_cleaning", "clean_v2", default_action="contract_validation_and_quarantine")
-    ev = evaluate_policy_offline(cand_v2, baseline, ds.decisions)
-    reg.register_candidate(cand_v2, ev)
+    cand_v2 = train_offline_policy(train_ds, "data_cleaning", "clean_v2", default_action="contract_validation_and_quarantine")
+    ev = evaluate_policy_offline(cand_v2, baseline, eval_ds, reward_model_decisions=train_ds)
+    reg.register_candidate(cand_v2, ev, evaluation_decisions=eval_ds)
     reg.approve_policy("data_cleaning", "clean_v2", approved_by="admin1", approver_role="admin")
     reg.activate_policy("data_cleaning", "clean_v2", actor="admin1")
 
@@ -81,32 +85,36 @@ def test_adaptive_controller_uses_active_policy_and_falls_back_to_bandit(tmp_pat
 
 def test_drift_monitoring_and_automatic_rollback(tmp_path: Path):
     svc, reg, ctrl = _setup_controller(tmp_path)
-    # Seed good historical data to approve v1 and v2
-    for i in range(4):
-        d_b = svc.record_decision(
-            decision_id=f"b_{i}", dataset_version=1, business_objective="obj",
-            domain="data_cleaning", context={"context_key": "obj"},
-            selected_action={"cleaning_strategy": "drop_incomplete"},
-            available_actions=["drop_incomplete", "preserve"], propensity=0.5,
-        )
-        svc.record_verification_outcome(d_b.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+    from learning.offline_rl import split_decisions_grouped
 
-        d_g = svc.record_decision(
-            decision_id=f"g_{i}", dataset_version=1, business_objective="obj",
-            domain="data_cleaning", context={"context_key": "obj"},
-            selected_action={"cleaning_strategy": "preserve"},
-            available_actions=["drop_incomplete", "preserve"], propensity=0.5,
-        )
-        svc.record_verification_outcome(d_g.decision_id, passed=True, data_quality_score=0.95)
+    # Seed good historical data across disjoint dataset versions (1=train, 2=eval) to approve v1 and v2
+    for ver in (1, 2):
+        for i in range(4):
+            d_b = svc.record_decision(
+                decision_id=f"b_v{ver}_{i}", dataset_version=ver, business_objective="obj",
+                domain="data_cleaning", context={"context_key": "obj"},
+                selected_action={"cleaning_strategy": "drop_incomplete"},
+                available_actions=["drop_incomplete", "preserve"], propensity=0.5,
+            )
+            svc.record_verification_outcome(d_b.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+
+            d_g = svc.record_decision(
+                decision_id=f"g_v{ver}_{i}", dataset_version=ver, business_objective="obj",
+                domain="data_cleaning", context={"context_key": "obj"},
+                selected_action={"cleaning_strategy": "preserve"},
+                available_actions=["drop_incomplete", "preserve"], propensity=0.5,
+            )
+            svc.record_verification_outcome(d_g.decision_id, passed=True, data_quality_score=0.95)
 
     ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    train_ds, eval_ds = split_decisions_grouped(ds.decisions, train_ratio=0.5)
     base = CandidatePolicy(version="base_v0", domain="data_cleaning", default_action="drop_incomplete")
     v1 = CandidatePolicy(version="v1", domain="data_cleaning", default_action="preserve")
     v2 = CandidatePolicy(version="v2", domain="data_cleaning", default_action="preserve")
-    reg.register_candidate(v1, evaluate_policy_offline(v1, base, ds.decisions))
+    reg.register_candidate(v1, evaluate_policy_offline(v1, base, eval_ds, reward_model_decisions=train_ds), evaluation_decisions=eval_ds)
     reg.approve_policy("data_cleaning", "v1", approved_by="admin1", approver_role="admin")
     reg.activate_policy("data_cleaning", "v1", actor="admin1")
-    reg.register_candidate(v2, evaluate_policy_offline(v2, base, ds.decisions))
+    reg.register_candidate(v2, evaluate_policy_offline(v2, base, eval_ds, reward_model_decisions=train_ds), evaluation_decisions=eval_ds)
     reg.approve_policy("data_cleaning", "v2", approved_by="admin1", approver_role="admin")
     reg.activate_policy("data_cleaning", "v2", actor="admin1")
     assert reg.get_active_policy("data_cleaning").version == "v2"
@@ -114,7 +122,7 @@ def test_drift_monitoring_and_automatic_rollback(tmp_path: Path):
     # Simulate sudden safety violation drift under v2
     for i in range(5):
         dd = svc.record_decision(
-            decision_id=f"drift_{i}", dataset_version=2, business_objective="obj",
+            decision_id=f"drift_{i}", dataset_version=3, business_objective="obj",
             domain="data_cleaning", context={"context_key": "obj"},
             selected_action={"cleaning_strategy": "preserve"},
             available_actions=["drop_incomplete", "preserve"], propensity=1.0,
@@ -192,18 +200,22 @@ def test_phase18_policy_governance_api_isolated(tmp_path: Path, monkeypatch):
     assert client.get("/api/policies/data_cleaning/status", headers=hdr_analyst).status_code == 403
     assert client.post("/api/policies/data_cleaning/promote", headers=hdr_analyst, json={"version": "v1"}).status_code == 403
 
-    # Seed evaluated candidate policies
-    for i in range(3):
-        db = svc.record_decision(decision_id=f"pb_{i}", dataset_version=1, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "drop"}, available_actions=["drop", "keep"], propensity=0.5)
-        svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
-        dg = svc.record_decision(decision_id=f"pg_{i}", dataset_version=1, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=0.5)
-        svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
+    from learning.offline_rl import split_decisions_grouped
+
+    # Seed evaluated candidate policies across disjoint dataset versions (1=train, 2=eval)
+    for ver in (1, 2):
+        for i in range(3):
+            db = svc.record_decision(decision_id=f"pb_v{ver}_{i}", dataset_version=ver, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "drop"}, available_actions=["drop", "keep"], propensity=0.5)
+            svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+            dg = svc.record_decision(decision_id=f"pg_v{ver}_{i}", dataset_version=ver, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=0.5)
+            svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
     ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    train_ds, eval_ds = split_decisions_grouped(ds.decisions, train_ratio=0.5)
     base = CandidatePolicy(version="v0", domain="data_cleaning", default_action="drop")
     v1 = CandidatePolicy(version="v1", domain="data_cleaning", default_action="keep")
     v2 = CandidatePolicy(version="v2", domain="data_cleaning", default_action="keep")
-    reg.register_candidate(v1, evaluate_policy_offline(v1, base, ds.decisions))
-    reg.register_candidate(v2, evaluate_policy_offline(v2, base, ds.decisions))
+    reg.register_candidate(v1, evaluate_policy_offline(v1, base, eval_ds, reward_model_decisions=train_ds), evaluation_decisions=eval_ds)
+    reg.register_candidate(v2, evaluate_policy_offline(v2, base, eval_ds, reward_model_decisions=train_ds), evaluation_decisions=eval_ds)
 
     # Admin promotes v1 then v2, checks status, rolls back to v1
     assert client.post("/api/policies/data_cleaning/promote", headers=hdr_admin, json={"version": "v1"}).status_code == 200
@@ -232,27 +244,31 @@ def test_policy_specific_baseline_min_samples_ci_and_check_drift_endpoint(tmp_pa
     app_module._init_dataset_db()
     app_module._ensure_security_tables()
 
-    # Seed approved v1 and v2 with policy-specific evaluation baseline (snips > 0.5)
-    for i in range(4):
-        db = svc.record_decision(decision_id=f"cb_{i}", dataset_version=1, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "drop"}, available_actions=["drop", "keep"], propensity=0.5)
-        svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
-        dg = svc.record_decision(decision_id=f"cg_{i}", dataset_version=1, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=0.5)
-        svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
-        svc.record_recommendation_feedback(dg.decision_id, accepted=True, submitted_by="u", tenant_id="default")
+    from learning.offline_rl import split_decisions_grouped
+
+    # Seed approved v1 and v2 across disjoint dataset versions (1=train, 2=eval)
+    for ver in (1, 2):
+        for i in range(4):
+            db = svc.record_decision(decision_id=f"cb_v{ver}_{i}", dataset_version=ver, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "drop"}, available_actions=["drop", "keep"], propensity=0.5)
+            svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+            dg = svc.record_decision(decision_id=f"cg_v{ver}_{i}", dataset_version=ver, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=0.5)
+            svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
+            svc.record_recommendation_feedback(dg.decision_id, accepted=True, submitted_by="u", tenant_id="default")
     ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    train_ds, eval_ds = split_decisions_grouped(ds.decisions, train_ratio=0.5)
     base = CandidatePolicy(version="v0", domain="data_cleaning", default_action="drop")
     v1 = CandidatePolicy(version="v1", domain="data_cleaning", default_action="keep")
     v2 = CandidatePolicy(version="v2", domain="data_cleaning", default_action="keep")
-    reg.register_candidate(v1, evaluate_policy_offline(v1, base, ds.decisions), actor="trainer")
+    reg.register_candidate(v1, evaluate_policy_offline(v1, base, eval_ds, reward_model_decisions=train_ds), actor="trainer", evaluation_decisions=eval_ds)
     reg.approve_policy("data_cleaning", "v1", approved_by="admin1", approver_role="admin")
     reg.activate_policy("data_cleaning", "v1", actor="admin1")
-    reg.register_candidate(v2, evaluate_policy_offline(v2, base, ds.decisions), actor="trainer")
+    reg.register_candidate(v2, evaluate_policy_offline(v2, base, eval_ds, reward_model_decisions=train_ds), actor="trainer", evaluation_decisions=eval_ds)
     reg.approve_policy("data_cleaning", "v2", approved_by="admin1", approver_role="admin")
     reg.activate_policy("data_cleaning", "v2", actor="admin1")
 
     # 3 failures < min_window_samples=5 must NOT roll back
     for i in range(3):
-        dd = svc.record_decision(decision_id=f"small_{i}", dataset_version=2, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=1.0, policy_version="v2")
+        dd = svc.record_decision(decision_id=f"small_{i}", dataset_version=3, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=1.0, policy_version="v2")
         svc.record_verification_outcome(dd.decision_id, passed=False, data_quality_score=0.1, hard_constraint_violated=True)
     rep_small = ctrl.monitor_policy_drift("data_cleaning", min_window_samples=5)
     assert rep_small.baseline_source == "policy_eval:v2:snips"
@@ -261,7 +277,7 @@ def test_policy_specific_baseline_min_samples_ci_and_check_drift_endpoint(tmp_pa
 
     # Add 2 more failures -> 5/5 >= min_window_samples=5 -> confirmed rollback via /check-drift endpoint
     for i in range(2):
-        dd = svc.record_decision(decision_id=f"confirm_{i}", dataset_version=2, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=1.0, policy_version="v2")
+        dd = svc.record_decision(decision_id=f"confirm_{i}", dataset_version=3, business_objective="o", domain="data_cleaning", context={"context_key": "o"}, selected_action={"cleaning_strategy": "keep"}, available_actions=["drop", "keep"], propensity=1.0, policy_version="v2")
         svc.record_verification_outcome(dd.decision_id, passed=False, data_quality_score=0.1, hard_constraint_violated=True)
 
     client = app_module.app.test_client()
@@ -287,31 +303,37 @@ def test_tenant_vs_global_policy_isolation_and_rbac(tmp_path: Path):
     reg = PolicyRegistry(db_path=tmp_path / "iso_reg.db")
     ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg, mode="active")
 
-    # Seed good decisions for tenant_a and tenant_b
+    from learning.offline_rl import split_decisions_grouped
+
+    # Seed good decisions across disjoint dataset versions (1=train, 2=eval) for tenant_a and tenant_b
     for tenant in ("tenant_a", "tenant_b"):
-        for i in range(4):
-            db = svc.record_decision(
-                decision_id=f"{tenant}_b_{i}", dataset_version=1, business_objective="o",
-                domain="data_cleaning", context={"context_key": "o"},
-                selected_action={"cleaning_strategy": "drop"},
-                available_actions=["drop", "keep"], propensity=0.5, tenant_id=tenant,
-            )
-            svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
-            dg = svc.record_decision(
-                decision_id=f"{tenant}_g_{i}", dataset_version=1, business_objective="o",
-                domain="data_cleaning", context={"context_key": "o"},
-                selected_action={"cleaning_strategy": "keep"},
-                available_actions=["drop", "keep"], propensity=0.5, tenant_id=tenant,
-            )
-            svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
+        for ver in (1, 2):
+            for i in range(4):
+                db = svc.record_decision(
+                    decision_id=f"{tenant}_b_v{ver}_{i}", dataset_version=ver, business_objective="o",
+                    domain="data_cleaning", context={"context_key": "o"},
+                    selected_action={"cleaning_strategy": "drop"},
+                    available_actions=["drop", "keep"], propensity=0.5, tenant_id=tenant,
+                )
+                svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+                dg = svc.record_decision(
+                    decision_id=f"{tenant}_g_v{ver}_{i}", dataset_version=ver, business_objective="o",
+                    domain="data_cleaning", context={"context_key": "o"},
+                    selected_action={"cleaning_strategy": "keep"},
+                    available_actions=["drop", "keep"], propensity=0.5, tenant_id=tenant,
+                )
+                svc.record_verification_outcome(dg.decision_id, passed=True, data_quality_score=0.95)
 
     ds_all = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    train_ds, eval_ds = split_decisions_grouped(ds_all.decisions, train_ratio=0.5)
     base = CandidatePolicy(version="base", domain="data_cleaning", default_action="drop")
     global_pol = CandidatePolicy(version="glob_v1", domain="data_cleaning", default_action="keep")
     tenant_a_pol = CandidatePolicy(version="ta_v1", domain="data_cleaning", default_action="keep")
 
-    reg.register_candidate(global_pol, evaluate_policy_offline(global_pol, base, ds_all.decisions), actor="trainer")
-    reg.register_candidate(tenant_a_pol, evaluate_policy_offline(tenant_a_pol, base, ds_all.decisions), actor="trainer", tenant_id="tenant_a")
+    ev_glob = evaluate_policy_offline(global_pol, base, eval_ds, reward_model_decisions=train_ds)
+    ev_ta = evaluate_policy_offline(tenant_a_pol, base, eval_ds, reward_model_decisions=train_ds)
+    reg.register_candidate(global_pol, ev_glob, actor="trainer", evaluation_decisions=eval_ds)
+    reg.register_candidate(tenant_a_pol, ev_ta, actor="trainer", tenant_id="tenant_a", evaluation_decisions=eval_ds)
 
     # Non-admin approver CANNOT approve global policy or another tenant's policy
     with pytest.raises(PermissionError, match="Global policy"):
@@ -369,20 +391,31 @@ def test_shadow_recommendation_never_receives_baseline_outcome(tmp_path: Path):
     for i in range(6):
         # Create a separate seed store so our real store ONLY has the shadow run
         pass
+    from learning.offline_rl import split_decisions_grouped
+
     seed_svc = FeedbackLearningService(records_db_path=tmp_path / "seed_lr.db", policy_db_path=tmp_path / "seed_lp.db")
-    for i in range(6):
-        d = seed_svc.record_decision(
-            decision_id=f"s_{i}", dataset_version=1, business_objective="o",
-            domain="data_cleaning", context={"context_key": "o"},
-            selected_action={"cleaning_strategy": "impute_cohort"},
-            available_actions=["impute_cohort", "contract_validation_and_quarantine"],
-            propensity=0.5,
-        )
-        seed_svc.record_verification_outcome(d.decision_id, passed=True, data_quality_score=0.95)
+    for ver in (1, 2):
+        for i in range(3):
+            db = seed_svc.record_decision(
+                decision_id=f"sb_v{ver}_{i}", dataset_version=ver, business_objective="o",
+                domain="data_cleaning", context={"context_key": "o"},
+                selected_action={"cleaning_strategy": "contract_validation_and_quarantine"},
+                available_actions=["impute_cohort", "contract_validation_and_quarantine"],
+                propensity=0.5,
+            )
+            seed_svc.record_verification_outcome(db.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+            d = seed_svc.record_decision(
+                decision_id=f"s_v{ver}_{i}", dataset_version=ver, business_objective="o",
+                domain="data_cleaning", context={"context_key": "o"},
+                selected_action={"cleaning_strategy": "impute_cohort"},
+                available_actions=["impute_cohort", "contract_validation_and_quarantine"],
+                propensity=0.5,
+            )
+            seed_svc.record_verification_outcome(d.decision_id, passed=True, data_quality_score=0.95)
     seed_ds = build_historical_decision_dataset(seed_svc.store, domain="data_cleaning")
-    ev = evaluate_policy_offline(cand, fake_base, seed_ds.decisions, min_ess=2.0)
-    ev.recommended_for_promotion = True
-    reg.register_candidate(cand, ev, actor="trainer")
+    train_s, eval_s = split_decisions_grouped(seed_ds.decisions, train_ratio=0.5)
+    ev = evaluate_policy_offline(cand, fake_base, eval_s, reward_model_decisions=train_s, min_ess=2.0)
+    reg.register_candidate(cand, ev, actor="trainer", evaluation_decisions=eval_s)
     reg.approve_policy("data_cleaning", "imp_sh_v1", approved_by="admin1", approver_role="admin")
     reg.activate_policy("data_cleaning", "imp_sh_v1", actor="admin1")
 

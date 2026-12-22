@@ -206,32 +206,47 @@ def test_phase17_18_split_ess_sod_and_version_scoped_drift(tmp_path: Path):
     reg = PolicyRegistry(db_path=tmp_path / "reg.db")
     ctrl = AdaptivePolicyController(feedback_service=svc, policy_registry=reg, mode="active")
 
-    for i in range(6):
-        d = svc.record_decision(
-            decision_id=f"d_{i}", dataset_version=1, business_objective="obj",
-            domain="data_cleaning", context={"context_key": "obj"},
-            selected_action={"cleaning_strategy": "safe_a"},
-            available_actions=["safe_a", "unseen_b"], propensity=1.0,
-            policy_version="v1",
-        )
-        svc.record_verification_outcome(d.decision_id, passed=True, data_quality_score=0.95)
+    from learning.offline_rl import split_decisions_grouped
+
+    for ver in (1, 2):
+        for i in range(3):
+            d_bad = svc.record_decision(
+                decision_id=f"db_v{ver}_{i}", dataset_version=ver, business_objective="obj",
+                domain="data_cleaning", context={"context_key": "obj"},
+                selected_action={"cleaning_strategy": "other"},
+                available_actions=["safe_a", "other", "unseen_b"], propensity=0.5,
+                policy_version="v1",
+            )
+            svc.record_verification_outcome(d_bad.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+            d = svc.record_decision(
+                decision_id=f"d_v{ver}_{i}", dataset_version=ver, business_objective="obj",
+                domain="data_cleaning", context={"context_key": "obj"},
+                selected_action={"cleaning_strategy": "safe_a"},
+                available_actions=["safe_a", "other", "unseen_b"], propensity=0.5,
+                policy_version="v1",
+            )
+            svc.record_verification_outcome(d.decision_id, passed=True, data_quality_score=0.95)
 
     ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
-    train, eval_slice = split_decisions_temporal(ds.decisions, train_ratio=0.67)
-    assert len(train) == 4 and len(eval_slice) == 2
+    train, eval_slice = split_decisions_grouped(ds.decisions, train_ratio=0.5)
+    assert len(train) == 6 and len(eval_slice) == 6
 
     unseen_cand = CandidatePolicy(version="unseen_v1", domain="data_cleaning", default_action="unseen_b")
     base = CandidatePolicy(version="base_v0", domain="data_cleaning", default_action="safe_a")
-    rep = evaluate_policy_offline(unseen_cand, base, eval_slice, min_ess=5.0)
+    rep = evaluate_policy_offline(unseen_cand, base, eval_slice, reward_model_decisions=train, min_ess=5.0)
     assert any("zero logged overlap" in w for w in rep.warnings)
     assert any("min_ess" in w for w in rep.warnings)
     assert rep.recommended_for_promotion is False
 
     # Separation of duties: actor who registered policy cannot approve it
     good = CandidatePolicy(version="v2", domain="data_cleaning", default_action="safe_a")
-    good_rep = evaluate_policy_offline(good, CandidatePolicy(version="b", domain="data_cleaning", default_action="other"), eval_slice)
-    good_rep.recommended_for_promotion = True
-    reg.register_candidate(good, good_rep, actor="admin_trainer")
+    good_rep = evaluate_policy_offline(
+        good,
+        CandidatePolicy(version="b", domain="data_cleaning", default_action="other"),
+        eval_slice,
+        reward_model_decisions=train,
+    )
+    reg.register_candidate(good, good_rep, actor="admin_trainer", evaluation_decisions=eval_slice)
     with pytest.raises(PermissionError, match="Separation of duties"):
         reg.approve_policy("data_cleaning", "v2", approved_by="admin_trainer", approver_role="admin")
     reg.approve_policy("data_cleaning", "v2", approved_by="independent_admin", approver_role="admin")
@@ -286,22 +301,38 @@ def test_selected_cleaning_strategy_actually_executes_in_workflow(tmp_path: Path
     assert r_keep.cleaned_rows[3]["price"] is None
 
     # 2. Active policy in workflow genuinely changes executed cleaning & logged action
+    from learning.offline_rl import split_decisions_grouped
+
     svc = FeedbackLearningService(records_db_path=tmp_path / "lr.db", policy_db_path=tmp_path / "lp.db")
     reg = PolicyRegistry(db_path=tmp_path / "reg.db")
-    for i in range(3):
-        d = svc.record_decision(
-            decision_id=f"seed_imp_{i}", dataset_version=1, business_objective="clean_obj",
-            domain="data_cleaning", context={"context_key": "clean_obj"},
-            selected_action={"cleaning_strategy": "impute_cohort"},
-            available_actions=["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"],
-            propensity=1.0,
-        )
-        svc.record_verification_outcome(d.decision_id, passed=True, data_quality_score=0.95)
+    for ver in (1, 2):
+        for i in range(3):
+            d_bad = svc.record_decision(
+                decision_id=f"seed_bad_v{ver}_{i}", dataset_version=ver, business_objective="clean_obj",
+                domain="data_cleaning", context={"context_key": "clean_obj"},
+                selected_action={"cleaning_strategy": "drop_incomplete"},
+                available_actions=["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"],
+                propensity=0.5,
+            )
+            svc.record_verification_outcome(d_bad.decision_id, passed=False, data_quality_score=0.2, hard_constraint_violated=True)
+            d = svc.record_decision(
+                decision_id=f"seed_imp_v{ver}_{i}", dataset_version=ver, business_objective="clean_obj",
+                domain="data_cleaning", context={"context_key": "clean_obj"},
+                selected_action={"cleaning_strategy": "impute_cohort"},
+                available_actions=["drop_incomplete", "impute_cohort", "contract_validation_and_quarantine"],
+                propensity=0.5,
+            )
+            svc.record_verification_outcome(d.decision_id, passed=True, data_quality_score=0.95)
     ds = build_historical_decision_dataset(svc.store, domain="data_cleaning")
+    train_ds, eval_ds = split_decisions_grouped(ds.decisions, train_ratio=0.5)
     cand = CandidatePolicy(version="imp_v1", domain="data_cleaning", default_action="impute_cohort")
-    ev = evaluate_policy_offline(cand, CandidatePolicy(version="b0", domain="data_cleaning", default_action="other"), ds.decisions)
-    ev.recommended_for_promotion = True
-    reg.register_candidate(cand, ev, actor="trainer")
+    ev = evaluate_policy_offline(
+        cand,
+        CandidatePolicy(version="b0", domain="data_cleaning", default_action="drop_incomplete"),
+        eval_ds,
+        reward_model_decisions=train_ds,
+    )
+    reg.register_candidate(cand, ev, actor="trainer", evaluation_decisions=eval_ds)
     reg.approve_policy("data_cleaning", "imp_v1", approved_by="approver", approver_role="admin")
     reg.activate_policy("data_cleaning", "imp_v1", actor="approver")
 
