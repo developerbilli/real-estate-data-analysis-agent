@@ -7,8 +7,9 @@ from flask import Flask, jsonify, render_template, request
 from werkzeug.utils import secure_filename
 
 from hitl.approval_manager import ApprovalManager
+from hitl.approval_policy import UnauthorizedActionError
 from hitl.auth import verify_jwt_token
-from hitl.security import safe_upload_path
+from hitl.security import authorize_action, safe_upload_path
 from orchestration.checkpointing import DurableCheckpointer
 from orchestration.graph import RealEstateWorkflowGraph
 from orchestration.state import AgentState
@@ -32,14 +33,13 @@ workflow_graph = RealEstateWorkflowGraph(
 )
 
 
-def _require_authenticated_user() -> str:
+def _require_authenticated_user():
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         raise PermissionError("Missing or invalid Authorization Bearer token.")
     token = auth_header[len("Bearer "):].strip()
     try:
-        user_id, _role = verify_jwt_token(token)
-        return user_id
+        return verify_jwt_token(token)
     except ValueError as exc:
         raise PermissionError(str(exc)) from exc
 
@@ -73,9 +73,12 @@ def index():
 @app.route("/api/upload", methods=["POST"])
 def upload_dataset():
     try:
-        user_id = _require_authenticated_user()
+        user_id, role = _require_authenticated_user()
+        authorize_action(role=role, action="upload_dataset", dataset_owner=user_id, actor=user_id)
     except PermissionError as exc:
         return jsonify({"error": str(exc)}), 401
+    except UnauthorizedActionError as exc:
+        return jsonify({"error": str(exc)}), 403
 
     if "file" not in request.files:
         return jsonify({"error": "No file provided."}), 400
@@ -99,7 +102,7 @@ def upload_dataset():
 @app.route("/api/analyze", methods=["POST"])
 def analyze():
     try:
-        user_id = _require_authenticated_user()
+        user_id, role = _require_authenticated_user()
     except PermissionError as exc:
         return jsonify({"error": str(exc)}), 401
 
@@ -114,9 +117,11 @@ def analyze():
     dataset_id = payload.get("dataset_id") or "ds_default"
     try:
         dataset_path = _get_owned_dataset(dataset_id, user_id)
+        owner = DATASET_REPOSITORY[dataset_id]["owner"]
+        authorize_action(role=role, action="run_analysis", dataset_owner=user_id if owner == "public" else owner, actor=user_id)
     except KeyError as exc:
         return jsonify({"error": str(exc)}), 404
-    except PermissionError as exc:
+    except (PermissionError, UnauthorizedActionError) as exc:
         return jsonify({"error": str(exc)}), 403
 
     wf_state = workflow_graph.run(
