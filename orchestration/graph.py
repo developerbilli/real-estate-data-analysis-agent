@@ -147,6 +147,11 @@ class RealEstateWorkflowGraph:
 
     def _finalize_report(self, state: AgentState) -> AgentState:
         t0 = time.perf_counter()
+        if not (state.verification_result and state.verification_result.get("passed") is True):
+            state.execution_status = "blocked"
+            self.checkpointer.save(state)
+            raise PermissionError("Cannot publish report: verification has not passed.")
+
         if state.pending_approval_id:
             self.approval_manager.enforce(
                 "final_report_publication",

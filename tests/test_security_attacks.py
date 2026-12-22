@@ -105,3 +105,24 @@ def test_jwt_secret_required_at_startup(monkeypatch):
     with pytest.raises(RuntimeError, match="APP_JWT_SECRET"):
         get_jwt_secret()
 
+
+def test_publication_blocked_when_verification_failed(tmp_path: Path):
+    from orchestration.checkpointing import DurableCheckpointer
+    from orchestration.graph import RealEstateWorkflowGraph
+    from orchestration.state import AgentState
+
+    graph = RealEstateWorkflowGraph(
+        checkpointer=DurableCheckpointer(tmp_path / "cp"),
+        approval_manager=ApprovalManager(),
+    )
+    bad_state = AgentState(
+        task_id="t_unverified",
+        dataset_ids=["ds_1"],
+        user_query="Test",
+        verification_result={"passed": False, "status": "BLOCKED"},
+    )
+    with pytest.raises(PermissionError, match="verification has not passed"):
+        graph._finalize_report(bad_state)
+    assert bad_state.execution_status == "blocked"
+    assert bad_state.final_report is None
+
