@@ -3,6 +3,7 @@
 from pathlib import Path
 import pytest
 
+from hitl.approval_manager import ApprovalManager, ApprovalRequest
 from hitl.approval_policy import UnauthorizedActionError
 from hitl.security import authorize_action, safe_upload_path, verify_approval_binding
 
@@ -32,4 +33,46 @@ def test_approval_invalidated_on_dataset_version_change():
     verify_approval_binding(approved_dataset_version=1, current_dataset_version=1)
     with pytest.raises(UnauthorizedActionError, match="Approval invalidated"):
         verify_approval_binding(approved_dataset_version=1, current_dataset_version=2)
+
+
+def test_approval_binding_cross_action_expiry_and_duplicates():
+    mgr = ApprovalManager()
+    req = ApprovalRequest(
+        approval_id="app_report_1",
+        action="final_report_publication",
+        reason="Publish",
+        impact="High",
+        dataset_id="ds_1",
+        dataset_version=1,
+        expires_at="2099-01-01T00:00:00+00:00",
+    )
+    mgr.create_request(req)
+
+    # Duplicate approval_id rejected
+    with pytest.raises(ValueError, match="Duplicate approval_id"):
+        mgr.create_request(req)
+
+    # Unauthorized approver role rejected
+    with pytest.raises(UnauthorizedActionError, match="not authorized"):
+        mgr.decide("app_report_1", "approved", decided_by="viewer_user", approver_role="viewer")
+
+    mgr.decide("app_report_1", "approved", decided_by="admin_user", approver_role="admin")
+
+    # Cross-action reuse blocked
+    with pytest.raises(UnauthorizedActionError, match="issued for 'final_report_publication'"):
+        mgr.enforce("external_action", approval_id="app_report_1")
+
+    # Expired approval blocked
+    mgr.create_request(
+        ApprovalRequest(
+            approval_id="app_expired",
+            action="external_action",
+            reason="Test",
+            impact="Low",
+            expires_at="2020-01-01T00:00:00+00:00",
+        )
+    )
+    mgr.decide("app_expired", "approved", decided_by="admin_user", approver_role="admin")
+    with pytest.raises(UnauthorizedActionError, match="expired"):
+        mgr.enforce("external_action", approval_id="app_expired")
 
