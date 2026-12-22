@@ -1,5 +1,7 @@
 """Unit tests for Phase 5 deterministic metrics engine."""
 
+import pytest
+
 from metrics.calculator import MetricCalculator
 from metrics.inventory_metrics import compute_area_wise_inventory, compute_inventory_summary
 from metrics.metric_registry import list_metrics_by_category
@@ -51,4 +53,7 @@ def test_calculator_provenance():
     assert res.dataset_id == "ds_test_v1"
     assert res.status == "ok"
     assert "price" in res.source_columns
+
+    with pytest.raises(NotImplementedError):
+        calc.compute_metric("total_sales_count", dataset_id="ds_test_v1", unit_rows=units)
 

@@ -9,6 +9,22 @@ from .pricing_metrics import compute_pricing_summary
 from .sales_metrics import compute_monthly_sales_and_price_growth, compute_sales_absorption_rate
 
 
+IMPLEMENTED_METRICS = {
+    "total_units",
+    "available_units",
+    "sold_units",
+    "unsold_units",
+    "avg_price",
+    "median_price",
+    "min_price",
+    "max_price",
+    "avg_price_per_sqft",
+    "sales_absorption_rate",
+    "mom_price_change_pct",
+    "monthly_sales_growth_pct",
+}
+
+
 class MetricCalculator:
     """Computes registered real estate KPIs deterministically with MetricResult provenance."""
 
@@ -22,6 +38,8 @@ class MetricCalculator:
     ) -> MetricResult:
         if metric_name not in METRIC_REGISTRY:
             raise KeyError(f"Metric '{metric_name}' is not in METRIC_REGISTRY.")
+        if metric_name not in IMPLEMENTED_METRICS:
+            raise NotImplementedError(f"Metric '{metric_name}' is registered but not implemented.")
 
         meta = METRIC_REGISTRY[metric_name]
         now = datetime.now(timezone.utc).isoformat()
