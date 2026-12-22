@@ -205,24 +205,70 @@ class RealEstateWorkflowGraph:
                     for m in target_metrics
                 ]
                 state.metrics = computed
-                # Benchmark governance & comparison
-                metrics_lookup = {m["metric_name"]: m for m in computed if "metric_name" in m}
+                # Cohort-level benchmark governance & comparison (never compare blended populations using rows[0])
                 bm_results = []
-                avg_psf_metric = metrics_lookup.get("avg_price_per_sqft")
-                if avg_psf_metric and avg_psf_metric.get("value") is not None:
-                    matching = [
-                        b for b in self.benchmark_registry.list_all()
-                        if b.metric_name == "avg_price_per_sqft"
-                    ]
-                    chosen_bm = matching[0] if matching else None
-                    comp = self.benchmark_comparator.compare(
-                        actual_value=float(avg_psf_metric["value"]),
-                        actual_unit=avg_psf_metric.get("unit") or "INR/sqft",
-                        benchmark=chosen_bm,
-                        actual_location=rows[0].get("locality") if rows else None,
-                        actual_property_type=rows[0].get("property_type") if rows else None,
+                all_psf_bms = [
+                    b for b in self.benchmark_registry.list_all()
+                    if b.metric_name == "avg_price_per_sqft"
+                ]
+                cohorts: dict = {}
+                for r in rows:
+                    c_loc = str(r.get("locality") or "").strip() or None
+                    c_pt = str(r.get("property_type") or "").strip() or None
+                    cohorts.setdefault((c_loc, c_pt), []).append(r)
+
+                for (c_loc, c_pt), c_rows in sorted(
+                    cohorts.items(), key=lambda kv: (kv[0][0] or "", kv[0][1] or "")
+                ):
+                    c_metric = self.calculator.compute_metric(
+                        "avg_price_per_sqft", dataset_id=state.task_id, unit_rows=c_rows
                     )
-                    bm_results.append(asdict(comp))
+                    if c_metric.value is None:
+                        continue
+                    c_periods = sorted({
+                        str(r["transaction_date"])[:7]
+                        for r in c_rows
+                        if r.get("transaction_date")
+                    })
+                    c_configs = sorted({
+                        str(r["configuration"]).strip()
+                        for r in c_rows
+                        if r.get("configuration")
+                    })
+                    c_period = c_periods[-1] if len(c_periods) == 1 else (f"{c_periods[0]}..{c_periods[-1]}" if c_periods else None)
+                    c_config = c_configs[0] if len(c_configs) == 1 else None
+
+                    # Match benchmark strictly on cohort locality & property_type (and segment/config if both present)
+                    exact_matches = [
+                        b for b in all_psf_bms
+                        if c_loc and b.location and b.location.strip().lower() == c_loc.lower()
+                        and c_pt and b.property_type and b.property_type.strip().lower() == c_pt.lower()
+                        and (not b.segment or not c_config or b.segment.strip().lower() == c_config.lower())
+                    ]
+                    if exact_matches:
+                        chosen_bm = exact_matches[0]
+                    elif all_psf_bms and (not c_loc or not c_pt):
+                        # Refuse to compare a cohort missing required location/property_type metadata
+                        chosen_bm = all_psf_bms[0]
+                    else:
+                        chosen_bm = None
+
+                    comp = self.benchmark_comparator.compare(
+                        actual_value=float(c_metric.value),
+                        actual_unit=c_metric.unit or "INR/sqft",
+                        benchmark=chosen_bm,
+                        actual_location=c_loc,
+                        actual_property_type=c_pt,
+                    )
+                    entry = asdict(comp)
+                    entry["cohort"] = {
+                        "locality": c_loc,
+                        "property_type": c_pt,
+                        "period": c_period,
+                        "configuration": c_config,
+                        "sample_size": len(c_rows),
+                    }
+                    bm_results.append(entry)
                 state.benchmarks = bm_results
                 risks = self.risk_scorer.evaluate_location_risks(rows)
                 state.risks = [r.model_dump() for r in risks]

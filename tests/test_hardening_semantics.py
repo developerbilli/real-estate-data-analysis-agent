@@ -436,3 +436,66 @@ def test_upload_endpoint_extracts_unstructured_document_isolated(tmp_path: Path,
     assert rec["starting_price_inr"] == 11_000_000.0
     assert rec["provenance_locations"]["project_name"] == "line:1"
     assert rec["extraction_method"] == "rule_based_regex"
+
+
+def test_mixed_cohort_benchmark_comparison_never_blends_populations(tmp_path: Path):
+    csv_file = tmp_path / "units_mixed_bm.csv"
+    csv_file.write_text(
+        "unit_id,project_id,availability_status,price,area_sqft,locality,property_type\n"
+        "U1,P1,Available,4000000,1000,Bopal,Residential\n"
+        "U2,P2,Available,6000000,1000,Satellite,Residential\n"
+        "U3,P3,Available,12000000,1000,SG Highway,Commercial\n",
+        encoding="utf-8",
+    )
+    reg = BenchmarkRegistry()
+    reg.add(
+        Benchmark(
+            metric_name="avg_price_per_sqft",
+            value=5000.0,
+            unit="INR/sqft",
+            category="internal",
+            location="Bopal",
+            property_type="Residential",
+            source="Internal Bopal Q4",
+            period="2026-Q4",
+            sample_size=25,
+            price_basis="transaction",
+        )
+    )
+    reg.add(
+        Benchmark(
+            metric_name="avg_price_per_sqft",
+            value=10000.0,
+            unit="INR/sqft",
+            category="internal",
+            location="SG Highway",
+            property_type="Commercial",
+            source="Internal SG Commercial Q4",
+            period="2026-Q4",
+            sample_size=20,
+            price_basis="transaction",
+        )
+    )
+    graph = RealEstateWorkflowGraph(
+        checkpointer=DurableCheckpointer(tmp_path / "cp_mix"),
+        approval_manager=ApprovalManager(storage_path=tmp_path / "app_mix.db"),
+        benchmark_registry=reg,
+    )
+    state = graph.run(
+        AgentState(task_id="task_mix_bm", dataset_ids=["ds_mix"], user_query="Compare cohorts"),
+        dataset_path=csv_file,
+    )
+    assert len(state.benchmarks) == 3
+    by_cohort = {
+        (b["cohort"]["locality"], b["cohort"]["property_type"]): b
+        for b in state.benchmarks
+    }
+    # Bopal Residential: actual 4000 vs benchmark 5000 -> -20.0%
+    assert by_cohort[("Bopal", "Residential")]["status"] == "compared"
+    assert by_cohort[("Bopal", "Residential")]["difference_pct"] == -20.0
+    assert by_cohort[("Bopal", "Residential")]["cohort"]["sample_size"] == 1
+    # Satellite Residential: no matching benchmark -> honest missing_benchmark (NOT compared against Bopal!)
+    assert by_cohort[("Satellite", "Residential")]["status"] == "missing_benchmark"
+    # SG Highway Commercial: actual 12000 vs benchmark 10000 -> +20.0%
+    assert by_cohort[("SG Highway", "Commercial")]["status"] == "compared"
+    assert by_cohort[("SG Highway", "Commercial")]["difference_pct"] == 20.0
