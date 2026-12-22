@@ -131,8 +131,22 @@
   <div class="container">
     <header>
       <h1>Real Estate Intelligence Agent</h1>
-      <span id="datasetBadge" class="badge">Dataset: real_estate_inventory.csv (Simulated)</span>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <span id="authBadge" class="badge">Not signed in</span>
+        <span id="datasetBadge" class="badge">Dataset: real_estate_inventory.csv (Simulated)</span>
+      </div>
     </header>
+
+    <div id="authCard" class="card">
+      <p class="section-title">Authentication</p>
+      <div class="input-row" style="flex-wrap:wrap;">
+        <input id="authUser" type="text" placeholder="User ID (e.g. alice)" />
+        <input id="authPass" type="password" placeholder="Password (min 8 chars)" style="flex:1; padding:10px 14px; border:1px solid var(--border); border-radius:8px; font-size:0.95rem;" />
+        <button onclick="loginUser()">Login</button>
+        <button onclick="registerUser()" style="background:#374151;">Register</button>
+      </div>
+      <div id="authMsg" style="font-size:0.85rem; margin-top:8px; color:var(--muted);"></div>
+    </div>
 
     <div class="card">
       <div class="input-row">
@@ -185,6 +199,53 @@
 
   <script>
     let activeDatasetId = null;
+    let authToken = sessionStorage.getItem("authToken") || null;
+    let authUser = sessionStorage.getItem("authUser") || null;
+
+    function updateAuthUI() {
+      const badge = document.getElementById("authBadge");
+      if (authToken && authUser) {
+        badge.textContent = `Signed in: ${authUser}`;
+      } else {
+        badge.textContent = "Not signed in";
+      }
+    }
+    updateAuthUI();
+
+    async function registerUser() {
+      const user_id = document.getElementById("authUser").value.trim();
+      const password = document.getElementById("authPass").value;
+      const msg = document.getElementById("authMsg");
+      const res = await fetch("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id, password })
+      });
+      const data = await res.json();
+      msg.textContent = res.ok ? `Registered '${data.user_id}'. Now click Login.` : (data.error || "Registration failed");
+    }
+
+    async function loginUser() {
+      const user_id = document.getElementById("authUser").value.trim();
+      const password = document.getElementById("authPass").value;
+      const msg = document.getElementById("authMsg");
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id, password })
+      });
+      const data = await res.json();
+      if (res.ok && data.access_token) {
+        authToken = data.access_token;
+        authUser = user_id;
+        sessionStorage.setItem("authToken", authToken);
+        sessionStorage.setItem("authUser", authUser);
+        updateAuthUI();
+        msg.textContent = "Login successful.";
+      } else {
+        msg.textContent = data.error || "Login failed";
+      }
+    }
 
     function setQuestion(text) {
       document.getElementById("questionInput").value = text;
@@ -192,12 +253,17 @@
     }
 
     async function uploadCSV() {
+      if (!authToken) { alert("Please login first."); return; }
       const fileInput = document.getElementById("csvUpload");
       if (!fileInput.files.length) return;
       const formData = new FormData();
       formData.append("file", fileInput.files[0]);
 
-      const res = await fetch("/api/upload", { method: "POST", body: formData });
+      const res = await fetch("/api/upload", {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${authToken}` },
+        body: formData
+      });
       const data = await res.json();
       if (res.ok) {
         activeDatasetId = data.dataset_id;
@@ -208,6 +274,7 @@
     }
 
     async function runAnalysis() {
+      if (!authToken) { alert("Please login first."); return; }
       const q = document.getElementById("questionInput").value.trim();
       if (!q) return;
       const btn = document.getElementById("askBtn");
@@ -217,7 +284,10 @@
       try {
         const res = await fetch("/api/analyze", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${authToken}`
+          },
           body: JSON.stringify({ question: q, dataset_id: activeDatasetId })
         });
         const data = await res.json();
