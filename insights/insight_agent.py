@@ -6,6 +6,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from .evidence_linker import EvidenceRef, LinkedInsight
+from .llm_guard import LLMOutputRejectedError, parse_and_validate_llm_insight, sanitize_untrusted_data_for_prompt
 
 
 class InsightAgent:
@@ -41,17 +42,30 @@ class InsightAgent:
         idx = 1
 
         # 1. Pricing + Benchmark + Risk synthesis
+        valid_metric_ids = set(metrics.keys())
+        valid_risk_ids = {r.get("risk_id", f"RISK-{i:03d}") for i, r in enumerate(risks, start=1)}
+
         for r in risks:
             rid = r.get("risk_id", f"RISK-{idx:03d}")
             cat = "Negative performance" if "unsold" in r.get("risk_name", "").lower() else "Operational concerns"
             summary = f"{r.get('risk_name')}: {'; '.join(r.get('evidence', []))}"
+            limitations = []
 
             if use_llm:
-                llm_text = self._call_ollama(
-                    f"Summarize this real estate finding cautiously without claiming causation: {summary}"
+                safe_input = sanitize_untrusted_data_for_prompt(summary)
+                prompt = (
+                    f"Return JSON matching InsightOutput(title, explanation, metric_ids, risk_ids, confidence, limitations) "
+                    f"using only metric_ids={sorted(valid_metric_ids)} and risk_ids={[rid]}. Input: {safe_input}"
                 )
-                if llm_text:
-                    summary = llm_text.strip()
+                llm_raw = self._call_ollama(prompt)
+                if llm_raw:
+                    try:
+                        parsed = parse_and_validate_llm_insight(llm_raw, valid_metric_ids, valid_risk_ids)
+                        summary = parsed.explanation
+                    except LLMOutputRejectedError as exc:
+                        limitations.append(f"LLM output rejected ({exc}); used deterministic fallback.")
+                else:
+                    limitations.append("LLM unavailable; used deterministic fallback.")
 
             insights.append(
                 LinkedInsight(
@@ -66,7 +80,7 @@ class InsightAgent:
                     ),
                     assumptions=["Current unit availability statuses reflect active market inventory."],
                     confidence="medium",
-                    missing_information=["Forward demand forecast", "Construction cost & financing"],
+                    missing_information=["Forward demand forecast", "Construction cost & financing"] + limitations,
                     alternative_explanations=["Recent project launch may temporarily inflate unsold ratio."],
                 )
             )

@@ -65,3 +65,27 @@ def test_prompt_injection_defense_and_ollama_unavailable():
     agent = InsightAgent(ollama_url="http://127.0.0.1:59999/api/generate")
     assert agent._call_ollama("hello") is None
 
+
+def test_insight_agent_enforces_llm_guard_and_records_fallback(monkeypatch):
+    agent = InsightAgent()
+    # Mock Ollama returning a hallucinated metric_id
+    monkeypatch.setattr(
+        agent,
+        "_call_ollama",
+        lambda prompt: json.dumps({
+            "title": "Hallucinated",
+            "explanation": "Fake claim",
+            "metric_ids": ["fake_metric"],
+            "risk_ids": [],
+            "confidence": 0.9,
+            "limitations": [],
+        }),
+    )
+    insights = agent.generate_insights(
+        metrics={"avg_price_per_sqft": {"value": 6000.0, "dataset_id": "ds_1", "status": "ok"}},
+        risks=[{"risk_id": "RISK-1", "risk_name": "High unsold", "evidence": ["70% unsold"]}],
+        use_llm=True,
+    )
+    assert "Fake claim" not in insights[0].summary
+    assert any("LLM output rejected" in m for m in insights[0].missing_information)
+
