@@ -184,7 +184,7 @@
   </div>
 
   <script>
-    let activeDatasetPath = null;
+    let activeDatasetId = null;
 
     function setQuestion(text) {
       document.getElementById("questionInput").value = text;
@@ -200,8 +200,8 @@
       const res = await fetch("/api/upload", { method: "POST", body: formData });
       const data = await res.json();
       if (res.ok) {
-        activeDatasetPath = data.dataset_path;
-        document.getElementById("datasetBadge").textContent = `Dataset: ${data.filename} (Uploaded)`;
+        activeDatasetId = data.dataset_id;
+        document.getElementById("datasetBadge").textContent = `Dataset: ${data.filename} (${data.dataset_id})`;
       } else {
         alert(data.error || "Upload failed");
       }
@@ -218,7 +218,7 @@
         const res = await fetch("/api/analyze", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question: q, dataset_path: activeDatasetPath })
+          body: JSON.stringify({ question: q, dataset_id: activeDatasetId })
         });
         const data = await res.json();
         if (!res.ok) {

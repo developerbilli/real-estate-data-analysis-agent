@@ -1,25 +1,47 @@
-"""Minimal Flask web app for the Real Estate Market Intelligence Agent."""
+"""Minimal Flask web app with server-side dataset_id resolution and ownership checks."""
 
+import uuid
 from pathlib import Path
+from typing import Dict, Any
 from flask import Flask, jsonify, render_template, request
 from werkzeug.utils import secure_filename
 
 from hitl.approval_manager import ApprovalManager
+from hitl.security import safe_upload_path
 from orchestration.checkpointing import DurableCheckpointer
 from orchestration.graph import RealEstateWorkflowGraph
 from orchestration.state import AgentState
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024  # 50 MB request-size limit
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DATASET = BASE_DIR / "data" / "real_estate_inventory.csv"
 UPLOAD_DIR = BASE_DIR / "data" / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
+# Server-side dataset repository mapping dataset_id -> {owner, path, filename}
+DATASET_REPOSITORY: Dict[str, Dict[str, Any]] = {
+    "ds_default": {"owner": "public", "path": DEFAULT_DATASET, "filename": DEFAULT_DATASET.name}
+}
+
 workflow_graph = RealEstateWorkflowGraph(
     checkpointer=DurableCheckpointer(BASE_DIR / "data" / "checkpoints"),
     approval_manager=ApprovalManager(),
 )
+
+
+def _current_user_id() -> str:
+    return (request.headers.get("X-User-Id") or "anonymous").strip()
+
+
+def _get_owned_dataset(dataset_id: str, user_id: str) -> Path:
+    entry = DATASET_REPOSITORY.get(dataset_id)
+    if not entry:
+        raise KeyError(f"Dataset '{dataset_id}' not found.")
+    if entry["owner"] != "public" and entry["owner"] != user_id:
+        raise PermissionError(f"User '{user_id}' is not authorized to access dataset '{dataset_id}'.")
+    return entry["path"]
 
 
 @app.route("/health")
@@ -47,25 +69,39 @@ def upload_dataset():
     if not f.filename or not f.filename.lower().endswith(".csv"):
         return jsonify({"error": "Please upload a valid .csv file."}), 400
 
-    filename = secure_filename(f.filename)
-    dest = UPLOAD_DIR / filename
+    dataset_id = f"ds_{uuid.uuid4().hex[:10]}"
+    clean_name = secure_filename(f.filename)
+    dest = safe_upload_path(UPLOAD_DIR, f"{dataset_id}_{clean_name}")
     f.save(dest)
-    return jsonify({"dataset_path": str(dest), "filename": filename})
+
+    DATASET_REPOSITORY[dataset_id] = {
+        "owner": _current_user_id(),
+        "path": dest,
+        "filename": clean_name,
+    }
+    return jsonify({"dataset_id": dataset_id, "filename": clean_name})
 
 
 @app.route("/api/analyze", methods=["POST"])
 def analyze():
     payload = request.get_json(silent=True) or {}
+    if "dataset_path" in payload:
+        return jsonify({"error": "Arbitrary dataset_path is not permitted; use dataset_id."}), 400
+
     question = (payload.get("question") or "").strip()
     if not question:
         return jsonify({"error": "Please enter a question."}), 400
 
-    dataset_path = Path(payload.get("dataset_path") or DEFAULT_DATASET)
-    if not dataset_path.exists():
-        return jsonify({"error": "Dataset file not found."}), 404
+    dataset_id = payload.get("dataset_id") or "ds_default"
+    try:
+        dataset_path = _get_owned_dataset(dataset_id, _current_user_id())
+    except KeyError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
 
     wf_state = workflow_graph.run(
-        AgentState(task_id=f"web_{abs(hash((str(dataset_path), question)))}", dataset_ids=[dataset_path.name], user_query=question),
+        AgentState(task_id=f"web_{abs(hash((dataset_id, question)))}", dataset_ids=[dataset_id], user_query=question),
         dataset_path=dataset_path,
     )
     vr = wf_state.verification_result or {"passed": False, "failed_layers": [], "issues": []}
@@ -82,11 +118,10 @@ def analyze():
             "checks_run": wf_state.completed_steps,
             "discrepancies": vr.get("issues", []),
         },
-        "is_simulated": dataset_path == DEFAULT_DATASET,
-        "dataset_name": dataset_path.name,
+        "is_simulated": dataset_id == "ds_default",
+        "dataset_id": dataset_id,
     })
 
 
 if __name__ == "__main__":
     app.run(host="127.0.0.1", port=5050, debug=False)
-
