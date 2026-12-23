@@ -31,4 +31,12 @@ jobs:
       - name: Dependency vulnerability scan
         run: pip-audit -r requirements.txt
       - name: Static security scan (Bandit)
-        run: bandit -r agents benchmarks evaluation hitl ingestion insights intelligence metrics orchestration planning profiling reporting risk verification app.py -ll
+        run: |
+          DIRS="agents benchmarks data_prep evaluation hitl ingestion insights intelligence learning metrics orchestration planning profiling reporting risk verification"
+          for d in $DIRS; do
+            if [ ! -d "$d" ]; then
+              echo "ERROR: Required scan directory '$d' is missing." >&2
+              exit 1
+            fi
+          done
+          bandit -r $DIRS app.py -ll
