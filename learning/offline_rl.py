@@ -3,8 +3,10 @@
 import hashlib
 import json
 import math
+import os
 import random
 import sqlite3
+import subprocess
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -120,6 +122,9 @@ class OfflineEvaluationReport(BaseModel):
     evaluation_dataset_checksum: str = ""
     reward_model_dataset_checksum: str = ""
     policy_version_evaluated: str = ""
+    evaluation_params: Dict[str, Any] = Field(default_factory=dict)
+    bootstrap_seed: int = 42
+    code_commit_sha: str = ""
     candidate_safety_violations: int
     baseline_safety_violations: int
     candidate_safety_violation_rate: float = 0.0
@@ -484,6 +489,24 @@ def _canonical_decisions_checksum(decisions: Sequence[HistoricalDecision]) -> st
     return _canonical_payload_checksum(_canonical_decisions_payload(decisions))
 
 
+def _resolve_code_commit_sha() -> str:
+    """Resolve current git commit SHA from environment or local repo without failing evaluation."""
+    for env_key in ("GIT_COMMIT_SHA", "GITHUB_SHA"):
+        val = (os.getenv(env_key) or "").strip()
+        if val:
+            return val
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            text=True,
+        ).strip()
+        return out or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
 def evaluate_policy_offline(
     candidate: CandidatePolicy,
     baseline: CandidatePolicy,
@@ -498,6 +521,7 @@ def evaluate_policy_offline(
     require_disjoint_dataset_versions: bool = True,
     available_actions: Optional[Sequence[str]] = None,
     n_bootstrap: int = 200,
+    bootstrap_seed: int = 42,
 ) -> OfflineEvaluationReport:
     """Compare candidate policy against baseline offline with disjoint holdout, CIs, ESS & safety gates."""
     domain_decisions = [d for d in decisions if d.domain == candidate.domain]
@@ -615,7 +639,7 @@ def evaluate_policy_offline(
     viol_rate = round(viol_c / len(domain_decisions), 4)
 
     s_ci_lo, s_ci_hi, d_ci_lo, d_ci_hi = _bootstrap_paired_ci95(
-        candidate, baseline, domain_decisions, reward_model, global_mean, max_weight, n_bootstrap=n_bootstrap
+        candidate, baseline, domain_decisions, reward_model, global_mean, max_weight, n_bootstrap=n_bootstrap, seed=bootstrap_seed
     )
 
     # Statistical & safety promotion gates
@@ -672,6 +696,18 @@ def evaluate_policy_offline(
         baseline_version=baseline.version,
         policy_version_evaluated=candidate.version,
         reward_model_version=reward_model_version,
+        evaluation_params={
+            "max_weight": max_weight,
+            "min_ess": min_ess,
+            "min_sample_count": min_sample_count,
+            "max_safety_violation_rate": max_safety_violation_rate,
+            "require_positive_ci_lower_bound": require_positive_ci_lower_bound,
+            "require_disjoint_dataset_versions": require_disjoint_dataset_versions,
+            "n_bootstrap": n_bootstrap,
+            "bootstrap_seed": bootstrap_seed,
+        },
+        bootstrap_seed=bootstrap_seed,
+        code_commit_sha=_resolve_code_commit_sha(),
         sample_count=len(domain_decisions),
         ips_candidate=ips_c,
         ips_baseline=ips_b,
@@ -777,6 +813,9 @@ class PolicyRegistry:
                     evaluation_json TEXT,
                     evaluation_dataset_json TEXT,
                     evaluation_dataset_checksum TEXT,
+                    training_dataset_json TEXT,
+                    training_dataset_checksum TEXT,
+                    code_commit_sha TEXT,
                     reward_model_version TEXT,
                     approved_by TEXT,
                     created_at TEXT NOT NULL,
@@ -807,6 +846,12 @@ class PolicyRegistry:
                 conn.execute("ALTER TABLE policy_versions ADD COLUMN evaluation_dataset_json TEXT")
             if "evaluation_dataset_checksum" not in pv_cols:
                 conn.execute("ALTER TABLE policy_versions ADD COLUMN evaluation_dataset_checksum TEXT")
+            if "training_dataset_json" not in pv_cols:
+                conn.execute("ALTER TABLE policy_versions ADD COLUMN training_dataset_json TEXT")
+            if "training_dataset_checksum" not in pv_cols:
+                conn.execute("ALTER TABLE policy_versions ADD COLUMN training_dataset_checksum TEXT")
+            if "code_commit_sha" not in pv_cols:
+                conn.execute("ALTER TABLE policy_versions ADD COLUMN code_commit_sha TEXT")
             if "reward_model_version" not in pv_cols:
                 conn.execute("ALTER TABLE policy_versions ADD COLUMN reward_model_version TEXT")
             al_cols = {r[1] for r in conn.execute("PRAGMA table_info(policy_audit_log)").fetchall()}
@@ -841,6 +886,7 @@ class PolicyRegistry:
         actor: str = "offline_trainer",
         tenant_id: Optional[str] = None,
         evaluation_decisions: Optional[Sequence[HistoricalDecision]] = None,
+        training_decisions: Optional[Sequence[HistoricalDecision]] = None,
     ) -> Dict[str, Any]:
         tkey = _normalize_policy_tenant(tenant_id)
         ts = _utc_now_iso()
@@ -856,14 +902,30 @@ class PolicyRegistry:
                 )
             eval_ds_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
             eval_ds_checksum = computed_checksum
+
+        train_ds_json: Optional[str] = None
+        train_ds_checksum: Optional[str] = evaluation.reward_model_dataset_checksum or None
+        if training_decisions is not None:
+            domain_train = [d for d in training_decisions if d.domain == policy.domain]
+            train_payload = _canonical_decisions_payload(domain_train)
+            computed_train_checksum = _canonical_payload_checksum(train_payload)
+            if evaluation.reward_model_dataset_checksum and computed_train_checksum != evaluation.reward_model_dataset_checksum:
+                raise ValueError(
+                    "Provided training_decisions checksum does not match OfflineEvaluationReport.reward_model_dataset_checksum."
+                )
+            train_ds_json = json.dumps(train_payload, sort_keys=True, separators=(",", ":"))
+            train_ds_checksum = computed_train_checksum
+
+        commit_sha = evaluation.code_commit_sha or _resolve_code_commit_sha()
         with self._lock, sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO policy_versions
                 (tenant_id, domain, version, status, policy_json, evaluation_json,
-                 evaluation_dataset_json, evaluation_dataset_checksum, reward_model_version,
-                 approved_by, created_at, updated_at)
-                VALUES (?, ?, ?, 'candidate', ?, ?, ?, ?, ?, NULL, ?, ?)
+                 evaluation_dataset_json, evaluation_dataset_checksum,
+                 training_dataset_json, training_dataset_checksum, code_commit_sha,
+                 reward_model_version, approved_by, created_at, updated_at)
+                VALUES (?, ?, ?, 'candidate', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                 """,
                 (
                     tkey,
@@ -873,6 +935,9 @@ class PolicyRegistry:
                     evaluation.model_dump_json(),
                     eval_ds_json,
                     eval_ds_checksum,
+                    train_ds_json,
+                    train_ds_checksum,
+                    commit_sha,
                     evaluation.reward_model_version,
                     ts,
                     ts,
@@ -886,7 +951,7 @@ class PolicyRegistry:
                     policy.version,
                     "registered",
                     actor,
-                    f"snips_imp={evaluation.snips_improvement}; rm={evaluation.reward_model_version}; oos={evaluation.reward_model_is_out_of_sample}",
+                    f"snips_imp={evaluation.snips_improvement}; rm={evaluation.reward_model_version}; oos={evaluation.reward_model_is_out_of_sample}; commit={commit_sha[:12]}",
                     ts,
                 ),
             )
@@ -904,8 +969,9 @@ class PolicyRegistry:
             row = conn.execute(
                 """
                 SELECT tenant_id, domain, version, status, policy_json, evaluation_json,
-                       evaluation_dataset_json, evaluation_dataset_checksum, reward_model_version,
-                       approved_by, created_at, updated_at
+                       evaluation_dataset_json, evaluation_dataset_checksum,
+                       training_dataset_json, training_dataset_checksum, code_commit_sha,
+                       reward_model_version, approved_by, created_at, updated_at
                 FROM policy_versions
                 WHERE tenant_id = ? AND domain = ? AND version = ?
                 """,
@@ -913,20 +979,39 @@ class PolicyRegistry:
             ).fetchone()
         if not row:
             return None
+        pol = CandidatePolicy.model_validate_json(row[4])
+        ev = OfflineEvaluationReport.model_validate_json(row[5]) if row[5] else None
+        eval_ds = json.loads(row[6]) if row[6] else None
+        train_ds = json.loads(row[8]) if row[8] else None
         return {
             "tenant_id": row[0],
             "scope": "global" if row[0] == GLOBAL_TENANT_ID else "tenant",
             "domain": row[1],
             "version": row[2],
             "status": row[3],
-            "policy": CandidatePolicy.model_validate_json(row[4]),
-            "evaluation": OfflineEvaluationReport.model_validate_json(row[5]) if row[5] else None,
-            "evaluation_dataset": json.loads(row[6]) if row[6] else None,
+            "policy": pol,
+            "evaluation": ev,
+            "evaluation_dataset": eval_ds,
             "evaluation_dataset_checksum": row[7],
-            "reward_model_version": row[8],
-            "approved_by": row[9],
-            "created_at": row[10],
-            "updated_at": row[11],
+            "training_dataset": train_ds,
+            "training_dataset_checksum": row[9],
+            "code_commit_sha": row[10],
+            "reward_model_version": row[11],
+            "approved_by": row[12],
+            "created_at": row[13],
+            "updated_at": row[14],
+            "reproducibility_bundle": {
+                "candidate_policy": pol.model_dump(),
+                "reward_model_version": row[11],
+                "evaluation_params": ev.evaluation_params if ev else {},
+                "bootstrap_seed": ev.bootstrap_seed if ev else None,
+                "code_commit_sha": row[10],
+                "training_dataset_checksum": row[9],
+                "evaluation_dataset_checksum": row[7],
+                "training_dataset_saved": train_ds is not None,
+                "evaluation_dataset_saved": eval_ds is not None,
+                "evaluation_report": ev.model_dump() if ev else None,
+            },
         }
 
     def get_active_policy(

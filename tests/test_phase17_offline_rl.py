@@ -152,15 +152,45 @@ def test_policy_registry_approval_promotion_and_rollback(tmp_path: Path):
 
     # Valid candidate beats baseline and passes safety + disjoint + CI gates
     good_eval = evaluate_policy_offline(
-        candidate_v2, baseline, eval_ds, reward_model_decisions=train_ds, reward_model_version="rm_v2"
+        candidate_v2,
+        baseline,
+        eval_ds,
+        reward_model_decisions=train_ds,
+        reward_model_version="rm_v2",
+        bootstrap_seed=123,
     )
-    registry.register_candidate(candidate_v2, good_eval, evaluation_decisions=eval_ds)
+    registry.register_candidate(
+        candidate_v2,
+        good_eval,
+        evaluation_decisions=eval_ds,
+        training_decisions=train_ds,
+    )
 
-    # Preserved evaluation dataset & metadata retrievable via get_version()
+    # Preserved evaluation + training snapshots & full reproducibility bundle via get_version()
     entry_v2 = registry.get_version("data_cleaning", "cleaning_v2")
     assert entry_v2["reward_model_version"] == "rm_v2"
     assert entry_v2["evaluation_dataset_checksum"] == good_eval.evaluation_dataset_checksum
     assert len(entry_v2["evaluation_dataset"]) == len(eval_ds)
+    assert entry_v2["training_dataset_checksum"] == good_eval.reward_model_dataset_checksum
+    assert len(entry_v2["training_dataset"]) == len(train_ds)
+    assert entry_v2["code_commit_sha"] != ""
+    bundle = entry_v2["reproducibility_bundle"]
+    assert bundle["bootstrap_seed"] == 123
+    assert bundle["evaluation_params"]["bootstrap_seed"] == 123
+    assert bundle["evaluation_params"]["min_ess"] == 3.0
+    assert bundle["training_dataset_saved"] is True
+    assert bundle["evaluation_dataset_saved"] is True
+    assert bundle["candidate_policy"]["version"] == "cleaning_v2"
+    assert bundle["evaluation_report"]["reward_model_version"] == "rm_v2"
+
+    # Mismatched training_decisions checksum rejected at registration
+    with pytest.raises(ValueError, match="training_decisions checksum does not match"):
+        registry.register_candidate(
+            CandidatePolicy(version="bad_train_snap", domain="data_cleaning", default_action="preserve_and_exclude"),
+            good_eval,
+            evaluation_decisions=eval_ds,
+            training_decisions=eval_ds,
+        )
 
     # Analyst cannot approve policy
     with pytest.raises(PermissionError):
