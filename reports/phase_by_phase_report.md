@@ -1,7 +1,7 @@
 # Real Estate Market Intelligence & Inventory Analysis Agent — Detailed Technical Report
 
-**Date:** 2026-12-22  
-**Test Suite Status:** 105 / 105 isolated tests passing (`python3 -m pytest --ignore=tests/test_flask_endpoints.py -q`, `0.65s`); `tests/test_flask_endpoints.py` (5 tests) currently fails locally due to corrupted `data/checkpoints/approvals.db` (`database disk image is malformed`).  
+**Date:** 2026-12-23  
+**Test Suite Status:** `126 passed in 6.29s` isolated tests (`python3 -m pytest --ignore=tests/test_flask_endpoints.py -q`); `tests/test_flask_endpoints.py` (5 tests) currently fails locally due to corrupted `data/checkpoints/approvals.db` (`database disk image is malformed`).  
 **Workspace:** `/Users/anusurya/Desktop/data analysis agent`
 
 ---
@@ -84,7 +84,7 @@ We built a modular, deterministic-first **Real Estate Market Intelligence & Inve
 - **Deliverables:** `intelligence/geospatial.py` (`haversine_km`), `intelligence/forecasting.py` (`estimate_monthly_sales_velocity` from dated sold/transaction records + `forecast_inventory_depletion` returning `insufficient_velocity_data` when history is absent), `intelligence/executive_report.py` (`ExecutiveReport`).
 
 ### Phases 13–18 — Autonomous Data Preparation & Adaptive Intelligence (`data_prep/`, `learning/`)
-- **Phase 13 — Autonomous Data Understanding (`data_prep/unstructured_extractor.py`):** `.txt`, `.json`, `.pdf` (optional `PyMuPDF`), `.docx` (optional `python-docx`) extraction into `ExtractedProjectRecord` with field-level provenance and confidence. OCR for scanned documents is not yet implemented.
+- **Phase 13 — Autonomous Data Understanding (`data_prep/unstructured_extractor.py`):** `.txt`, `.json`, `.pdf` (optional `PyMuPDF`), `.docx` (optional `python-docx`) extraction into `ExtractedProjectRecord` with exact line/page/table provenance, rule-based confidence/completeness, an optional OCR hook (`use_ocr=False` default), and conversion into versioned `.structured.csv` datasets on `/api/upload`.
 - **Phase 14 — Intelligent Data Cleaning (`data_prep/cleaning_pipeline.py`):** 3-level `run_cleaning_pipeline()` (Level 1 auto normalization of status/property type/locality/INR price/area, Level 2 exact vs. conflicting duplicates, ambiguous slash dates, missing fields & IQR outlier flags, Level 3 quarantine for unparseable/non-positive/non-finite/contradictory records) with SHA-256 `dataset_checksum`.
 - **Phase 15 — Autonomous EDA & Feature Engineering (`data_prep/feature_registry.py`, `data_prep/eda_engine.py`):** 8 registered features, leak-free `reference_rows` cohort averages, `validate_features()`, `check_feature_leakage()` (direct, formula, proxy correlation, temporal overlap), 6-category statistical EDA (Pearson/Spearman/OLS slope, cross-tabs, consecutive-month MoM & observed velocity, locality psf, IQR anomalies), `generate_eda_report()`, and `build_analysis_ready_dataset()` wired into `RealEstateWorkflowGraph`.
 - **Phase 16 — Feedback & Preference Learning (`learning/decision_record.py`, `learning/policy_bandit.py`, `learning/feedback_service.py`):** Immutable `LearningRecord` + append-only `feedback_events` SQLite store, tenant-scoped contextual bandit with propensity tracking, hard safety gate, `build_learning_dataset()`, and authenticated Flask endpoints (`/api/feedback/recommendations`, `/api/feedback/corrections`, `/api/feedback/dataset`).

@@ -1,8 +1,8 @@
 # Real Estate Market Intelligence & Inventory Analysis Agent — Project Summary Report
 
-**Date:** December 22, 2026  
+**Date:** December 23, 2026  
 **Repository:** `developerbilli/real-estate-data-analysis-agent` (branches `security-hardening` & `main`)  
-**Verification Status:** `105/105` isolated tests passing (`python3 -m pytest --ignore=tests/test_flask_endpoints.py -q` in `0.65s`). Note: the 5 tests in `tests/test_flask_endpoints.py` currently fail locally due to a corrupted `data/checkpoints/approvals.db` file (`database disk image is malformed`).
+**Verification Status:** `126 passed in 6.29s` isolated tests (`python3 -m pytest --ignore=tests/test_flask_endpoints.py -q`). Note: the 5 tests in `tests/test_flask_endpoints.py` currently fail locally due to a pre-existing corrupted `data/checkpoints/approvals.db` file (`database disk image is malformed`).
 
 ---
 
@@ -51,6 +51,7 @@ We built an end-to-end **Real Estate Market Intelligence & Inventory Analysis Ag
 ## 4. Known Gaps & Next Steps
 
 1. **Reset corrupted local DB:** Reset local `data/checkpoints/approvals.db` (or migrate `tests/test_flask_endpoints.py` to isolated `tmp_path` fixtures so tests never touch local runtime state).
-2. **Production Hardening:** Install/switch to `argon2-cffi` password hashing in `hitl/auth.py`, pin `Dockerfile` base image digest and CI action SHAs, and add categorized `pytest` reporting in CI.
-3. **Phase 13+ Data Expansion:** Add OCR for scanned PDFs/images and validate against real-world (non-synthetic) developer datasets with domain analysts.
-4. **Live LLM & Shadow Evaluation:** Enable live Ollama inference behind `llm_guard.py` when deployed with a reachable model host, and review shadow-mode learning datasets before promoting any learned policy to `active`.
+2. **Production Hardening:** `argon2-cffi==25.1.0` is now pinned in `requirements.txt` with automatic rehashing on login (and `PBKDF2-HMAC-SHA256` at `600,000` iterations as fallback). Remaining items: pin `Dockerfile` base image digest and CI action SHAs, and add categorized `pytest` reporting in CI.
+3. **Phase 13+ Data Expansion:** Wire production OCR backends into the existing optional OCR hook (`use_ocr=False` default) and validate against real-world (non-synthetic) developer datasets with domain analysts.
+4. **Live LLM & Shadow Evaluation:** Set `ENABLE_LIVE_LLM=true` when deployed with a reachable Ollama host (validated behind `llm_guard.py`), and collect disjoint out-of-sample evaluation datasets before promoting any learned policy to `active`.
+¬
