@@ -9,7 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from hitl.auth import hash_password, verify_password
+from hitl.auth import (
+    get_active_password_hasher,
+    hash_password,
+    needs_rehash,
+    verify_password,
+    verify_password_and_rehash,
+)
 from hitl.security import validate_archive_resource_limits
 from learning.adaptive_controller import AdaptivePolicyController
 from learning.feedback_service import FeedbackLearningService
@@ -27,12 +33,68 @@ def test_password_hashing_upgrade_and_legacy_verification():
     assert verify_password("StrongPass123!", hashed) is True
     assert verify_password("WrongPass123!", hashed) is False
 
-    # Legacy 100,000-iteration `<salt_hex>:<dk_hex>` hash still verifies cleanly
+    # Legacy 100,000-iteration `<salt_hex>:<dk_hex>` hash still verifies cleanly and flags rehash
     salt = b"0123456789abcdef"
     dk = hashlib.pbkdf2_hmac("sha256", b"LegacyPass123", salt, 100_000)
     legacy = f"{salt.hex()}:{dk.hex()}"
     assert verify_password("LegacyPass123", legacy) is True
     assert verify_password("WrongLegacy", legacy) is False
+    assert needs_rehash(legacy) is True
+    assert needs_rehash(hashed) is False
+
+    # Lower-iteration versioned PBKDF2 hash also triggers rehash
+    low_dk = hashlib.pbkdf2_hmac("sha256", b"LegacyPass123", salt, 200_000)
+    low_pbkdf2 = f"pbkdf2_sha256$200000${salt.hex()}${low_dk.hex()}"
+    assert needs_rehash(low_pbkdf2) is True
+    ok_bad, new_bad = verify_password_and_rehash("WrongPass", low_pbkdf2)
+    assert ok_bad is False and new_bad is None
+    ok_good, new_good = verify_password_and_rehash("LegacyPass123", low_pbkdf2)
+    assert ok_good is True and new_good is not None
+    assert new_good.startswith("$argon2id$") or new_good.startswith("pbkdf2_sha256$600000$")
+    assert verify_password("LegacyPass123", new_good) is True
+
+
+def test_login_auto_rehashes_legacy_password_only_on_success(tmp_path: Path, monkeypatch):
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "DATASET_DB_PATH", tmp_path / "rehash.db")
+    app_module._init_dataset_db()
+    app_module._ensure_security_tables()
+
+    salt = b"fedcba9876543210"
+    legacy_dk = hashlib.pbkdf2_hmac("sha256", b"MigrateMe123!", salt, 100_000)
+    legacy_hash = f"{salt.hex()}:{legacy_dk.hex()}"
+    with sqlite3.connect(tmp_path / "rehash.db") as conn:
+        conn.execute(
+            "INSERT INTO users (user_id, password_hash, role) VALUES (?, ?, ?)",
+            ("legacy_user", legacy_hash, "analyst"),
+        )
+        conn.commit()
+
+    client = app_module.app.test_client()
+    # Failed login must NOT mutate the stored hash
+    r_fail = client.post("/api/auth/login", json={"user_id": "legacy_user", "password": "WrongPassword!"})
+    assert r_fail.status_code == 401
+    with sqlite3.connect(tmp_path / "rehash.db") as conn:
+        still_legacy = conn.execute("SELECT password_hash FROM users WHERE user_id = 'legacy_user'").fetchone()[0]
+    assert still_legacy == legacy_hash
+
+    # Successful login transparently upgrades the stored hash to the active scheme
+    r_ok = client.post("/api/auth/login", json={"user_id": "legacy_user", "password": "MigrateMe123!"})
+    assert r_ok.status_code == 200
+    assert "access_token" in r_ok.get_json()
+    with sqlite3.connect(tmp_path / "rehash.db") as conn:
+        upgraded = conn.execute("SELECT password_hash FROM users WHERE user_id = 'legacy_user'").fetchone()[0]
+    assert upgraded != legacy_hash
+    if get_active_password_hasher() == "argon2id":
+        assert upgraded.startswith("$argon2id$")
+    else:
+        assert upgraded.startswith("pbkdf2_sha256$600000$")
+    assert needs_rehash(upgraded) is False
+
+    # Subsequent login succeeds with the upgraded hash
+    r_again = client.post("/api/auth/login", json={"user_id": "legacy_user", "password": "MigrateMe123!"})
+    assert r_again.status_code == 200
 
 
 def test_archive_resource_limits_reject_malformed_and_zip_bombs(tmp_path: Path):

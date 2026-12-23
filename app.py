@@ -16,7 +16,13 @@ from ingestion.loader import DatasetLoader
 from reporting.exporter import sanitize_csv_cell
 from hitl.approval_manager import ApprovalManager
 from hitl.approval_policy import UnauthorizedActionError
-from hitl.auth import create_jwt_token, get_jwt_secret, hash_password, verify_jwt_token, verify_password
+from hitl.auth import (
+    create_jwt_token,
+    get_jwt_secret,
+    hash_password,
+    verify_jwt_token,
+    verify_password_and_rehash,
+)
 from learning.adaptive_controller import AdaptivePolicyController
 from learning.feedback_service import FeedbackLearningService
 from learning.offline_rl import PolicyRegistry
@@ -239,8 +245,18 @@ def login_user():
         return jsonify({"error": str(exc)}), 429
     with sqlite3.connect(DATASET_DB_PATH) as conn:
         row = conn.execute("SELECT password_hash, role FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    if not row or not verify_password(password, row[0]):
+    if not row:
         return jsonify({"error": "Invalid credentials."}), 401
+    is_valid, upgraded_hash = verify_password_and_rehash(password, row[0])
+    if not is_valid:
+        return jsonify({"error": "Invalid credentials."}), 401
+    if upgraded_hash is not None:
+        with sqlite3.connect(DATASET_DB_PATH) as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE user_id = ? AND password_hash = ?",
+                (upgraded_hash, user_id, row[0]),
+            )
+            conn.commit()
     token = create_jwt_token(user_id=user_id, role=row[1])
     return jsonify({"access_token": token, "token_type": "Bearer"}), 200
 
