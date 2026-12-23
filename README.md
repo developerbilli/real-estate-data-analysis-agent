@@ -4,8 +4,20 @@ A deterministic-first, verifiable multi-agent system for real estate inventory, 
 
 ## Installation
 
+Choose an explicit installation profile so optional parsers are installed when needed:
+
 ```bash
+# 1. Core application (CSV, XLSX, TXT, JSON, Argon2id auth, Flask/Gunicorn)
 pip install -r requirements.txt
+
+# 2. PDF / DOCX extraction profile (adds PyMuPDF and python-docx)
+pip install -r requirements-docs.txt
+
+# 3. OCR-enabled extraction profile (adds pytesseract + Pillow; requires system 'tesseract' binary)
+pip install -r requirements-ocr.txt
+
+# 4. Development & testing profile (adds pytest, bandit, pip-audit)
+pip install -r requirements-dev.txt
 python3 -m pytest -v
 ```
 

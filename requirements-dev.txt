@@ -1,0 +1,6 @@
+# Development, testing, and security-scanning profile
+-r requirements.txt
+pytest==9.0.3
+bandit>=1.7.0
+pip-audit>=2.7.0
+

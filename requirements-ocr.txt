@@ -1,0 +1,5 @@
+# Optional OCR-enabled extraction profile (also requires system 'tesseract' binary)
+-r requirements-docs.txt
+pytesseract>=0.3.10
+Pillow>=10.0.0
+
