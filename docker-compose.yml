@@ -1,12 +1,18 @@
 version: "3.9"
 services:
   ollama:
+    # Pin to an immutable registry digest in production: ollama/ollama:0.5.7@sha256:<verified-digest>
     image: ollama/ollama:0.5.7
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ollama_data:/root/.ollama
 
   real-estate-agent:
     build: .
+    user: "10001:10001"
+    restart: unless-stopped
     ports:
       - "127.0.0.1:5050:5050"
     security_opt:
@@ -14,13 +20,26 @@ services:
     cap_drop:
       - ALL
     read_only: true
+    pids_limit: 256
     tmpfs:
-      - /tmp
+      - /tmp:size=64m,noexec,nosuid,nodev
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5050/health', timeout=4).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     environment:
       - APP_JWT_SECRET=${APP_JWT_SECRET:?Set APP_JWT_SECRET in .env}
       - OLLAMA_MODEL=qwen2.5:7b
       - OLLAMA_URL=http://ollama:11434/api/generate
     volumes:
+      # Ensure host directory is owned by 10001:10001 before starting: chown -R 10001:10001 ./data
       - ./data:/app/data
     depends_on:
       - ollama
